@@ -10,9 +10,8 @@
 #include "../base/io_single_format_factory.h"
 
 #include <TopoDS_Shape.hxx>
-#include <unordered_map>
+#include <memory>
 #include <string>
-#include <vector>
 
 namespace Mayo::IO {
 
@@ -42,8 +41,8 @@ private:
         int aci = 0;
         TopoDS_Shape shape;
     };
-    std::unordered_map<std::string, std::vector<Entity>> m_layers;
     Parameters m_params;
+    std::unique_ptr<Internal> m_internal;
 };
 
 // Provides factory to create DxfReader objects

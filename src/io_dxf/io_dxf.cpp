@@ -54,6 +54,8 @@
 #include <sstream>
 #include <string_view>
 
+#include <variant>
+
 #define MAYO_IO_DXF_DEBUG_TRACE 1
 
 namespace Mayo::IO {
@@ -94,13 +96,60 @@ gp_Vec toOccVec(const DxfCoords& coords)
     return { coords.x, coords.y, coords.z };
 }
 
+gp_Dir toOccDir(const DxfCoords& coords, const gp_Dir& defaultDir = gp::DZ())
+{
+    using namespace MathUtils;
+    if (fuzzyIsNull(coords.x) && fuzzyIsNull(coords.y) && fuzzyIsNull(coords.z))
+        return defaultDir;
+
+    const gp_Vec v = toOccVec(coords);
+    if (v.SquareMagnitude() <= Precision::SquareConfusion())
+        return defaultDir;
+
+    return v;
+}
+
+
+// Construction base OCS (u,v,w) stable numériquement
+gp_Ax2 makeOcs(const DxfCoords& normal, const gp_Pnt& originWcs = gp::Origin())
+{
+    const gp_Dir w = toOccDir(normal);
+    // Règle stable: si |w.Z| < ~sqrt(1/2), prendre a = (0,0,1), sinon a = (1,0,0)
+    gp_Dir a = (std::abs(w.Z()) < 0.7071067811865476) ? gp::DZ() : gp::DX();
+    gp_Vec uvec = a ^ gp_Vec(w); // a × w
+    if (uvec.SquareMagnitude() <= Precision::SquareConfusion()) {
+        a = gp::DY();
+        uvec = a ^ gp_Vec(w);
+    }
+
+    return gp_Ax3(originWcs, uvec, w ^ uvec);
+}
+
+class DxfReadLib {
+public:
+    using stringref = std::string_view;
+
+    using HeaderVarValue = std::variant<
+        std::monostate,
+        bool,
+        int,       // Group codes: 70
+        double,    // Group codes: 40
+        stringref, // Group codes: 1, 2, 3
+        DxfCoords  // Group codes: 10+20+30
+    >;
+
+    HeaderVarValue headerVarValue(stringref name) const;
+
+    void read();
+
+};
+
 } // namespace
 
 class DxfReader::Internal : public CDxfRead {
 private:
     Messenger* m_messenger = nullptr;
     DxfReader::Parameters m_params;
-    std::unordered_map<std::string, std::vector<DxfReader::Entity>> m_layers;
     TaskProgress* m_progress = nullptr;
     std::uintmax_t m_fileSize = 0;
     std::uintmax_t m_fileReadSize = 0;
@@ -116,25 +165,8 @@ public:
 
     void setMessenger(Messenger* messenger) { m_messenger = messenger; }
     void setParameters(const DxfReader::Parameters& params) { m_params = params; }
-    const auto& layers() const { return m_layers; }
-
-    // CDxfRead's virtual functions
-    void OnReadLine(const DxfCoords& s, const DxfCoords& e, bool hidden) override;
-    void OnReadPolyline(const Dxf_POLYLINE& polyline) override;
-    void OnReadPoint(const DxfCoords& s) override;
-    void OnReadText(const Dxf_TEXT& text) override;
-    void OnReadMText(const Dxf_MTEXT& text) override;
-    void OnReadArc(const DxfCoords& s, const DxfCoords& e, const DxfCoords& c, bool dir, bool hidden) override;
-    void OnReadCircle(const DxfCoords& s, const DxfCoords& c, bool dir, bool hidden) override;
-    void OnReadEllipse(const DxfCoords& c, double major_radius, double minor_radius, double rotation, double start_angle, double end_angle, bool dir) override;
-    void OnReadSpline(const Dxf_SPLINE& spline) override;
-    void OnReadInsert(const Dxf_INSERT& ins) override;
-    void OnReadDimension(const DxfCoords& s, const DxfCoords& e, const DxfCoords& point, double rotation) override;
-    void OnReadSolid(const Dxf_SOLID& solid) override;
-    void OnRead3dFace(const Dxf_3DFACE& face) override;
 
     void ReportError(const std::string& msg) override;
-    void AddGraphics() const override;
 
     static OccHandle<Geom_BSplineCurve> createSplineFromPolesAndKnots(const Dxf_SPLINE& spline);
     static OccHandle<Geom_BSplineCurve> createInterpolationSpline(const Dxf_SPLINE& spline);
@@ -177,23 +209,24 @@ public:
 
 bool DxfReader::readFile(const FilePath& filepath, TaskProgress* progress)
 {
-    m_layers.clear();
-    DxfReader::Internal internalReader(filepath, progress);
-    internalReader.setParameters(m_params);
-    internalReader.setMessenger(this->messenger() ? this->messenger() : &Messenger::null());
-    internalReader.DoRead();
-    m_layers = std::move(internalReader.layers());
-    return !internalReader.Failed();
+    m_internal = std::make_unique<DxfReader::Internal>(filepath, progress);
+    m_internal->setParameters(m_params);
+    m_internal->setMessenger(this->messenger() ? this->messenger() : &Messenger::null());
+    m_internal->read();
+    return !m_internal->failed();
 }
 
 TDF_LabelSequence DxfReader::transfer(DocumentPtr doc, TaskProgress* progress)
 {
+    if (!m_internal)
+        return {};
+
     TDF_LabelSequence seqLabel;
     OccHandle<XCAFDoc_ShapeTool> shapeTool = doc->xcaf().shapeTool();
     OccHandle<XCAFDoc_ColorTool> colorTool = doc->xcaf().colorTool();
     OccHandle<XCAFDoc_LayerTool> layerTool = doc->xcaf().layerTool();
     std::unordered_map<std::string, TDF_Label> mapLayerNameLabel;
-    std::unordered_map<ColorIndex_t, TDF_Label> mapAciColorLabel;
+    std::unordered_map<DxfColorIndex, TDF_Label> mapAciColorLabel;
 
     auto fnAddRootShape = [&](const TopoDS_Shape& shape, const std::string& shapeName, TDF_Label layer) {
         const TDF_Label labelShape = shapeTool->NewShape();
@@ -206,7 +239,7 @@ TDF_LabelSequence DxfReader::transfer(DocumentPtr doc, TaskProgress* progress)
         return labelShape;
     };
 
-    auto fnAddAci = [&](ColorIndex_t aci) -> TDF_Label {
+    auto fnAddAci = [&](DxfColorIndex aci) -> TDF_Label {
         auto it = mapAciColorLabel.find(aci);
         if (it != mapAciColorLabel.cend())
             return it->second;
@@ -214,18 +247,18 @@ TDF_LabelSequence DxfReader::transfer(DocumentPtr doc, TaskProgress* progress)
         if (0 <= aci && CppUtils::cmpLess(aci, std::size(aciTable))) {
             const RGB_Color& c = aciTable[aci].second;
             const TDF_Label colorLabel = colorTool->AddColor(
-                        Quantity_Color(c.r / 255., c.g / 255., c.b / 255., Quantity_TOC_RGB)
+                Quantity_Color(c.r / 255., c.g / 255., c.b / 255., Quantity_TOC_RGB)
             );
             mapAciColorLabel.insert({ aci, colorLabel });
             return colorLabel;
         }
 
-        return TDF_Label();
+        return TDF_Label{};
     };
 
     int iShape = 0;
     int shapeCount = 0;
-    for (const auto& [layerName, vecEntity] : m_layers) {
+    for (const auto& [layerName, vecEntity] : m_internal->layers()) {
         if (!startsWith(layerName, "BLOCKS")) {
             shapeCount = CppUtils::safeStaticCast<int>(shapeCount + vecEntity.size());
             const TDF_Label layerLabel = layerTool->AddLayer(to_OccExtString(layerName));
@@ -243,7 +276,7 @@ TDF_LabelSequence DxfReader::transfer(DocumentPtr doc, TaskProgress* progress)
     };
 
     if (!m_params.groupLayers) {
-        for (const auto& [layerName, vecEntity] : m_layers) {
+        for (const auto& [layerName, vecEntity] : m_internal->layers()) {
             if (startsWith(layerName, "BLOCKS"))
                 continue; // Skip
 
@@ -257,7 +290,7 @@ TDF_LabelSequence DxfReader::transfer(DocumentPtr doc, TaskProgress* progress)
         }
     }
     else {
-        for (const auto& [layerName, vecEntity] : m_layers) {
+        for (const auto& [layerName, vecEntity] : m_internal->layers()) {
             if (startsWith(layerName, "BLOCKS"))
                 continue; // Skip
 
@@ -405,7 +438,7 @@ DxfReader::Internal::Internal(const FilePath& filepath, TaskProgress* progress)
     : CDxfRead(filepath.u8string().c_str()),
       m_progress(progress)
 {
-    if (!this->Failed())
+    if (!this->failed())
         m_fileSize = filepathFileSize(filepath);
 }
 
@@ -433,7 +466,7 @@ void DxfReader::Internal::OnReadPolyline(const Dxf_POLYLINE& polyline)
         std::vector<Poly_Triangle> vecTriangle;
         vecTriangle.reserve(meshFaceCount);
         for (int i = 0; i < meshFaceCount; ++i) {
-            const Dxf_VERTEX& face = vertices.at(meshVertexCount + i);
+            const Dxf_POLYLINE::Vertex& face = vertices.at(meshVertexCount + i);
             const auto meshVertex1 = std::abs(face.polyfaceMeshVertex1);
             const auto meshVertex2 = std::abs(face.polyfaceMeshVertex2);
             const auto meshVertex3 = std::abs(face.polyfaceMeshVertex3);
@@ -513,11 +546,6 @@ void DxfReader::Internal::OnReadText(const Dxf_TEXT& text)
     else if (vjust == DxfVJustification::Middle)
         vAlign = Graphic3d_VTA_CENTER;
 
-    // Ensure non-null extrusion direction
-    gp_Vec extDir = toOccVec(text.extrusionDirection);
-    if (extDir.Magnitude() < gp::Resolution())
-        extDir = gp::DZ();
-
     // Alignment point
     const bool applyFirstAlignPnt =
         hjust == DxfHJustification::Left
@@ -545,10 +573,11 @@ void DxfReader::Internal::OnReadText(const Dxf_TEXT& text)
         && xAxisDir.IsEqual(gp::DX(), Precision::Confusion(), Precision::Angular()))
     {
         gp_Trsf rotTrsf;
-        rotTrsf.SetRotation(gp_Ax1(pt, gp::DZ()), text.rotationAngle);
+        rotTrsf.SetRotation(gp_Ax1(pt, gp::DZ()), MathUtils::degreeToRadian(text.rotationAngle));
         xAxisDir = gp::DX().Transformed(rotTrsf);
     }
 
+    const gp_Dir extDir = toOccDir(text.extrusionDirection);
     const gp_Ax3 locText(pt, extDir, xAxisDir);
     Font_BRepTextBuilder brepTextBuilder;
     const auto occTextStr = string_conv<NCollection_String>(text.str);
@@ -587,11 +616,6 @@ void DxfReader::Internal::OnReadMText(const Dxf_MTEXT& text)
     else if (ap == 7 || ap == 8 || ap == 9)
         vAlign = Graphic3d_VTA_BOTTOM;
 
-    // Ensure non-null extrusion direction
-    gp_Vec extDir = toOccVec(text.extrusionDirection);
-    if (extDir.Magnitude() < gp::Resolution())
-        extDir = gp::DZ();
-
     // Ensure non-null x-axis direction
     gp_Vec xAxisDir = toOccVec(text.xAxisDirection);
     if (xAxisDir.Magnitude() < gp::Resolution())
@@ -604,11 +628,12 @@ void DxfReader::Internal::OnReadMText(const Dxf_MTEXT& text)
         && xAxisDir.IsEqual(gp::DX(), Precision::Confusion(), Precision::Angular()))
     {
         gp_Trsf rotTrsf;
-        rotTrsf.SetRotation(gp_Ax1(pt, gp::DZ()), text.rotationAngle);
+        rotTrsf.SetRotation(gp_Ax1(pt, gp::DZ()), MathUtils::degreeToRadian(text.rotationAngle));
         xAxisDir = gp::DX().Transformed(rotTrsf);
     }
 
     const auto occTextStr = string_conv<NCollection_String>(text.str);
+    const gp_Dir extDir = toOccDir(text.extrusionDirection);
     const gp_Ax3 locText(pt, extDir, xAxisDir);
     Font_BRepTextBuilder brepTextBuilder;
 #if OCC_VERSION_HEX >= OCC_VERSION_CHECK(7, 5, 0)
@@ -648,12 +673,12 @@ void DxfReader::Internal::OnReadArc(const DxfCoords& s, const DxfCoords& e, cons
 }
 
 // Excerpted from FreeCad/src/Mod/Import/App/ImpExpDxf
-void DxfReader::Internal::OnReadCircle(const DxfCoords& s, const DxfCoords& c, bool dir, bool /*hidden*/)
+void DxfReader::Internal::OnReadCircle(const Dxf_CIRCLE& circle)
 {
-    const gp_Pnt p0 = this->toPnt(s);
-    const gp_Dir up = dir ? gp::DZ() : -gp::DZ();
-    const gp_Pnt pc = this->toPnt(c);
-    const gp_Circ circle(gp_Ax2(pc, up), p0.Distance(pc));
+
+    const gp_Dir extDir = toOccDir(circle.extrusionDirection);
+    const gp_Pnt pc = this->toPnt(circle.centerPoint);
+    const gp_Circ circle(gp_Ax2(pc, extDir), circle.radius);
     if (circle.Radius() > 0) {
         const TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(circle);
         this->addShape(edge);
@@ -763,10 +788,13 @@ void DxfReader::Internal::OnReadInsert(const Dxf_INSERT& ins)
 
         gp_Trsf trsfRotZ;
         if (!MathUtils::fuzzyIsNull(ins.rotationAngle))
-            trsfRotZ.SetRotation(gp::OZ(), ins.rotationAngle);
+            trsfRotZ.SetRotation(gp::OZ(), MathUtils::degreeToRadian(ins.rotationAngle));
 
         gp_Trsf trsfMove;
-        trsfMove.SetTranslation(this->toPnt(ins.insertPoint).XYZ());
+        const Dxf_BLOCK* block = this->findBlock(ins.blockName);
+        const gp_XYZ insertPnt = this->toPnt(ins.insertPoint).XYZ();
+        const gp_XYZ blockBasePnt = this->toPnt(block ? block->basePoint : DxfCoords{}).XYZ();
+        trsfMove.SetTranslation(insertPnt + blockBasePnt);
 
         comp.Location(trsfRotZ * trsfMove);
         this->addShape(comp);
@@ -829,16 +857,16 @@ void DxfReader::Internal::AddGraphics() const
 
 gp_Pnt DxfReader::Internal::toPnt(const DxfCoords& coords) const
 {
-    double sp1(coords.x);
-    double sp2(coords.y);
-    double sp3(coords.z);
+    double sp1 = coords.x;
+    double sp2 = coords.y;
+    double sp3 = coords.z;
     if (!MathUtils::fuzzyEqual(m_params.scaling, 1.)) {
         sp1 = sp1 * m_params.scaling;
         sp2 = sp2 * m_params.scaling;
         sp3 = sp3 * m_params.scaling;
     }
 
-    return gp_Pnt(sp1, sp2, sp3);
+    return gp_Pnt{sp1, sp2, sp3};
 }
 
 void DxfReader::Internal::addShape(const TopoDS_Shape& shape)
