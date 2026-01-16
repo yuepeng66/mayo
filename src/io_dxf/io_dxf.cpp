@@ -122,7 +122,8 @@ gp_Ax2 makeOcs(const DxfCoords& normal, const gp_Pnt& originWcs = gp::Origin())
         uvec = a ^ gp_Vec(w);
     }
 
-    return gp_Ax3(originWcs, uvec, w ^ uvec);
+    //return gp_Ax3(originWcs, uvec, w ^ uvec);
+    return {};
 }
 
 class DxfReadLib {
@@ -156,7 +157,7 @@ private:
     Resource_FormatType m_srcEncoding = Resource_ANSI;
 
 protected:
-    void get_line() override;
+    void getLine() override;
     bool setSourceEncoding(const std::string& codepage) override;
     std::string toUtf8(const std::string& strSource) override;
 
@@ -256,6 +257,13 @@ TDF_LabelSequence DxfReader::transfer(DocumentPtr doc, TaskProgress* progress)
         return TDF_Label{};
     };
 
+    for (const Dxf_EntityVariant& entity : m_internal->allEntities()) {
+        std::visit(Cpp::Overloaded{
+
+        });
+    }
+
+
     int iShape = 0;
     int shapeCount = 0;
     for (const auto& [layerName, vecEntity] : m_internal->layers()) {
@@ -349,9 +357,9 @@ void DxfReader::applyProperties(const PropertyGroup* group)
     }
 }
 
-void DxfReader::Internal::get_line()
+void DxfReader::Internal::getLine()
 {
-    CDxfRead::get_line();
+    CDxfRead::getLine();
     m_fileReadSize += this->gcount();
     if (m_progress)
         m_progress->setValue(MathUtils::toPercent(m_fileReadSize, 0, m_fileSize));

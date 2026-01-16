@@ -11,18 +11,16 @@
 #endif
 #include <cassert>
 #include <cctype>
-#include <clocale>
 #include <cmath>
+#include <locale>
 #if __cpp_lib_to_chars
 #  include <charconv>
 #endif
 
-#include <functional>
+#include <algorithm>
 #include <iomanip>
 #include <stdexcept>
 
-#include "../base/filepath.h"
-#include "../base/math_utils.h"
 #include "dxf.h"
 
 #include <iostream>
@@ -137,15 +135,6 @@ double stringToDouble(const std::string& line, StringToErrorMode errorMode)
 
 using namespace DxfPrivate;
 
-Base::Vector3d toVector3d(const double* a)
-{
-    Base::Vector3d result;
-    result.x = a[0];
-    result.y = a[1];
-    result.z = a[2];
-    return result;
-}
-
 CDxfRead::CDxfRead(const char* filepath)
     : m_ifs(filepath)
 {
@@ -187,57 +176,57 @@ double CDxfRead::mm(double value) const
     // MEASUREMENT specifies English units, but
     // INSUNITS specifies millimeters or is not specified
     //(millimeters is our default)
-    if (m_measurement_inch && (m_eUnits == eMillimeters)) {
+    if (m_measurement_inch && (m_unit == DxfUnit::Millimeters)) {
         value *= 25.4;
     }
 
-    switch (m_eUnits) {
-    case eUnspecified:
-        return (value * 1.0);  // We don't know any better.
-    case eInches:
+    switch (m_unit) {
+    case DxfUnit::Unspecified:
+        return (value * 1.0);  // We don't know any better
+    case DxfUnit::Inches:
         return (value * 25.4);
-    case eFeet:
+    case DxfUnit::Feet:
         return (value * 25.4 * 12);
-    case eMiles:
+    case DxfUnit::Miles:
         return (value * 1609344.0);
-    case eMillimeters:
+    case DxfUnit::Millimeters:
         return (value * 1.0);
-    case eCentimeters:
+    case DxfUnit::Centimeters:
         return (value * 10.0);
-    case eMeters:
+    case DxfUnit::Meters:
         return (value * 1000.0);
-    case eKilometers:
+    case DxfUnit::Kilometers:
         return (value * 1000000.0);
-    case eMicroinches:
+    case DxfUnit::Microinches:
         return (value * 25.4 / 1000.0);
-    case eMils:
+    case DxfUnit::Mils:
         return (value * 25.4 / 1000.0);
-    case eYards:
+    case DxfUnit::Yards:
         return (value * 3 * 12 * 25.4);
-    case eAngstroms:
+    case DxfUnit::Angstroms:
         return (value * 0.0000001);
-    case eNanometers:
+    case DxfUnit::Nanometers:
         return (value * 0.000001);
-    case eMicrons:
+    case DxfUnit::Microns:
         return (value * 0.001);
-    case eDecimeters:
+    case DxfUnit::Decimeters:
         return (value * 100.0);
-    case eDekameters:
+    case DxfUnit::Dekameters:
         return (value * 10000.0);
-    case eHectometers:
+    case DxfUnit::Hectometers:
         return (value * 100000.0);
-    case eGigameters:
+    case DxfUnit::Gigameters:
         return (value * 1000000000000.0);
-    case eAstronomicalUnits:
+    case DxfUnit::AstronomicalUnits:
         return (value * 149597870690000.0);
-    case eLightYears:
+    case DxfUnit::LightYears:
         return (value * 9454254955500000000.0);
-    case eParsecs:
+    case DxfUnit::Parsecs:
         return (value * 30856774879000000000.0);
     default:
-        return (value * 1.0);  // We don't know any better.
-    } // End switch
-} // End mm() method
+        return (value * 1.0);  // We don't know any better
+    }
+}
 
 const Dxf_BLOCK* CDxfRead::findBlock(DxfStringRef name) const
 {
@@ -264,7 +253,7 @@ bool CDxfRead::readEntity(
     )
 {
     while (!m_ifs.eof()) {
-        get_line();
+        getLine();
         const int n = stringToInt(m_str, StringToErrorMode::ReturnErrorValue);
         if (n == 0) {
             // Next item found, so finish with line
@@ -280,7 +269,7 @@ bool CDxfRead::readEntity(
             return false;
         }
 
-        get_line();
+        getLine();
         fnCodeHandler(n);
     }
 
@@ -291,7 +280,6 @@ bool CDxfRead::readEntity(
 bool CDxfRead::ReadLine()
 {
     Dxf_LINE line;
-    line.type = Dxf_BaseEntity::Type::Line;
     auto fnEntityHandler = [&]{
         this->addEntity(std::move(line), m_lines);
     };
@@ -314,7 +302,6 @@ bool CDxfRead::ReadLine()
 bool CDxfRead::ReadPoint()
 {
     Dxf_POINT point;
-    point.type = Dxf_BaseEntity::Type::Point;
     auto fnEntityHandler = [&]{
         this->addEntity(std::move(point), m_points);
     };
@@ -337,7 +324,6 @@ bool CDxfRead::ReadPoint()
 bool CDxfRead::ReadArc()
 {
     Dxf_ARC arc;
-    arc.type = Dxf_BaseEntity::Type::Arc;
     auto fnEntityHandler = [&]{
         this->addEntity(std::move(arc), m_arcs);
     };
@@ -369,7 +355,6 @@ bool CDxfRead::ReadSpline()
     int controlPointCount = 0;
     int fitPointCount = 0;
     Dxf_SPLINE spline;
-    spline.type = Dxf_BaseEntity::Type::Spline;
     auto fnEntityHandler = [&]{
         this->addEntity(std::move(spline), m_splines);
     };
@@ -397,10 +382,10 @@ bool CDxfRead::ReadSpline()
             spline.fitPoints.reserve(fitPointCount);
             break;
         case 12: case 22: case 32:
-            HandleVectorCoordCode<12, 22, 32>(n, &spline.startTangents);
+            this->handleVectorCoordCode<12, 22, 32>(n, &spline.startTangents);
             break;
         case 13: case 23: case 33:
-            HandleVectorCoordCode<13, 23, 33>(n, &spline.endTangents);
+            this->handleVectorCoordCode<13, 23, 33>(n, &spline.endTangents);
             break;
         case 40:
             spline.knots.push_back(mm(stringToDouble(m_str)));
@@ -409,10 +394,10 @@ bool CDxfRead::ReadSpline()
             spline.weights.push_back(mm(stringToDouble(m_str)));
             break;
         case 10: case 20: case 30:
-            HandleVectorCoordCode<10, 20, 30>(n, &spline.controlPoints);
+            this->handleVectorCoordCode<10, 20, 30>(n, &spline.controlPoints);
             break;
         case 11: case 21: case 31:
-            HandleVectorCoordCode<11, 21, 31>(n, &spline.fitPoints);
+            this->handleVectorCoordCode<11, 21, 31>(n, &spline.fitPoints);
             break;
         case 42:
             spline.knotTolerance = stringToDouble(m_str);
@@ -434,7 +419,6 @@ bool CDxfRead::ReadSpline()
 bool CDxfRead::ReadCircle()
 {
     Dxf_CIRCLE circle;
-    circle.type = Dxf_BaseEntity::Type::Circle;
     auto fnEntityHandler = [&]{
         this->addEntity(std::move(circle), m_circles);
     };
@@ -457,8 +441,6 @@ bool CDxfRead::ReadCircle()
 bool CDxfRead::ReadMText()
 {
     Dxf_MTEXT text;
-    text.type = Dxf_BaseEntity::Type::MText;
-
     bool withinAcadColumnInfo = false;
     bool withinAcadColumns = false;
     bool withinAcadDefinedHeight = false;
@@ -516,15 +498,15 @@ bool CDxfRead::ReadMText()
         if (withinAcadColumnInfo) {
             // 1040/1070 extended data code was found at beginning of current iteration
             const int xn = stringToInt(m_str, StringToErrorMode::ReturnErrorValue);
-            get_line(); // Skip 1040/1070 line
-            get_line(); // Get value line of extended data code
+            getLine(); // Skip 1040/1070 line
+            getLine(); // Get value line of extended data code
             switch (xn) {
             case 75: { // 1070
                 const int t = stringToInt(m_str);
                 if (0 <= t && t <= 2)
                     text.acadColumnInfo_Type = static_cast<Dxf_MTEXT::ColumnType>(t);
             }
-            break;
+                break;
             case 76: // 1070
                 text.acadColumnInfo_Count = stringToInt(m_str);
                 break;
@@ -548,8 +530,8 @@ bool CDxfRead::ReadMText()
         if (withinAcadDefinedHeight) {
             // 1040/1070 extended data code was found at beginning of current iteration
             const int xn = stringToInt(m_str, StringToErrorMode::ReturnErrorValue);
-            get_line(); // Skip 1040/1070 line
-            get_line(); // Get value line of extended data code
+            getLine(); // Skip 1040/1070 line
+            getLine(); // Get value line of extended data code
             if (xn == 46)
                 text.acadDefinedHeight = mm(stringToDouble(m_str));
 
@@ -581,7 +563,7 @@ bool CDxfRead::ReadMText()
             const int ap = stringToInt(m_str);
             if (ap >= 1 && ap <= 9)
                 text.attachmentPoint = static_cast<Dxf_MTEXT::AttachmentPoint>(ap);
-            }
+        }
             break;
         case 11: case 21: case 31:
             this->handleCoordCode<11, 21, 31>(n, &text.xAxisDirection);
@@ -600,7 +582,6 @@ bool CDxfRead::ReadMText()
 bool CDxfRead::ReadText()
 {
     Dxf_TEXT text;
-    text.type = Dxf_BaseEntity::Type::Text;
     auto fnEntityHandler = [&]{
         this->addEntity(std::move(text), m_texts);
     };
@@ -634,7 +615,7 @@ bool CDxfRead::ReadText()
             const int hjust = stringToInt(m_str);
             if (hjust >= 0 && hjust <= 5)
                 text.horizontalJustification = static_cast<Dxf_TEXT::HorizontalJustification>(hjust);
-            }
+        }
             break;
         case 11: case 21: case 31:
             this->handleCoordCode<11, 21, 31>(n, &text.secondAlignmentPoint);
@@ -646,7 +627,7 @@ bool CDxfRead::ReadText()
             const int vjust = stringToInt(m_str);
             if (vjust >= 0 && vjust <= 3)
                 text.verticalJustification = static_cast<Dxf_TEXT::VerticalJustification>(vjust);
-            }
+        }
             break;
         default:
             this->handleCommonGroupCode(&text, n);
@@ -659,7 +640,6 @@ bool CDxfRead::ReadText()
 bool CDxfRead::ReadEllipse()
 {
     Dxf_ELLIPSE ellipse;
-    ellipse.type = Dxf_BaseGeom2dEntity::Type::Ellipse;
     auto fnEntityHandler = [&]{
         this->addEntity(std::move(ellipse), m_ellipses);
     };
@@ -691,7 +671,6 @@ bool CDxfRead::ReadEllipse()
 bool CDxfRead::ReadLwPolyLine()
 {
     Dxf_LWPOLYLINE polyline;
-    polyline.type = Dxf_BaseGeom2dEntity::Type::LwPolyline;
     unsigned declaredSize = 0;
     Dxf_LWPOLYLINE::Vertex vertex;
     auto fnEntityHandler = [&]{
@@ -748,10 +727,11 @@ bool CDxfRead::ReadVertex(Dxf_POLYLINE::Vertex* vertex)
     bool x_found = false;
     bool y_found = false;
     while (!m_ifs.eof()) {
-        get_line();
+        getLine();
         const int n = stringToInt(m_str, StringToErrorMode::ReturnErrorValue);
         if (n == 0) {
-            put_line(m_str);    // read one line too many.  put it back.
+            // Read one line too many.  put it back.
+            putLine(m_str);
             return x_found && y_found;
         }
         else if (isStringToErrorValue(n)) {
@@ -759,7 +739,7 @@ bool CDxfRead::ReadVertex(Dxf_POLYLINE::Vertex* vertex)
             return false;
         }
 
-        get_line();
+        getLine();
         switch (n){
         case 10: case 20: case 30:
             x_found = x_found || n == 10;
@@ -778,7 +758,7 @@ bool CDxfRead::ReadVertex(Dxf_POLYLINE::Vertex* vertex)
                 vertex->bulge = Dxf_POLYLINE::Vertex::Bulge::StraightSegment;
             else
                 vertex->bulge = Dxf_POLYLINE::Vertex::Bulge::SemiCircle;
-            }
+        }
             break;
         case 70:
             vertex->flags = stringToUnsigned(m_str);
@@ -804,7 +784,6 @@ bool CDxfRead::ReadVertex(Dxf_POLYLINE::Vertex* vertex)
 bool CDxfRead::Read3dFace()
 {
     Dxf_3DFACE face;
-    face.type = Dxf_BaseGeom2dEntity::Type::Face3D;
     auto fnEntityHandler = [&]{
         this->addEntity(std::move(face), m_3dfaces);
     };
@@ -837,7 +816,6 @@ bool CDxfRead::Read3dFace()
 bool CDxfRead::ReadSolid()
 {
     Dxf_SOLID solid;
-    solid.type = Dxf_BaseGeom2dEntity::Type::Solid;
     auto fnEntityHandler = [&]{
         this->addEntity(std::move(solid), m_solids);
     };
@@ -870,38 +848,18 @@ bool CDxfRead::ReadSolid()
     return this->readEntity(fnEntityHandler, fnCodeHandler, "Solid");
 }
 
-bool CDxfRead::ReadSection()
-{
-    get_line();
-    get_line();
-    return true;
-}
-
-bool CDxfRead::ReadTable()
-{
-    get_line();
-    get_line();
-    return true;
-}
-
-bool CDxfRead::ReadEndSec()
-{
-    return true;
-}
-
 bool CDxfRead::ReadPolyLine()
 {
     Dxf_POLYLINE polyline;
-    polyline.type = Dxf_BaseEntity::Type::Polyline;
     while (!m_ifs.eof()) {
-        get_line();
+        getLine();
         const int n = stringToInt(m_str, StringToErrorMode::ReturnErrorValue);
         if (isStringToErrorValue(n)) {
             this->ReportError_readInteger("DXF::ReadPolyLine()");
             return false;
         }
 
-        get_line();
+        getLine();
         switch (n) {
         case 0:
             if (m_str == "VERTEX") {
@@ -951,7 +909,6 @@ bool CDxfRead::ReadPolyLine()
 bool CDxfRead::ReadInsert()
 {
     Dxf_INSERT insert;
-    insert.type = Dxf_BaseGeom2dEntity::Type::Insert;
     auto fnEntityHandler = [&]{
         this->addEntity(std::move(insert), m_inserts);
     };
@@ -1006,7 +963,7 @@ bool CDxfRead::ReadDimension()
     double rot = -1.0; // rotation
 
     while (!m_ifs.eof()) {
-        get_line();
+        getLine();
         const int n = stringToInt(m_str, StringToErrorMode::ReturnErrorValue);
         if (n == 0) {
             // next item found
@@ -1018,7 +975,7 @@ bool CDxfRead::ReadDimension()
             return false;
         }
 
-        get_line();
+        getLine();
         switch (n){
         case 13: case 23: case 33:
             // start coords
@@ -1052,30 +1009,28 @@ bool CDxfRead::ReadDimension()
     return false;
 }
 
-
 bool CDxfRead::ReadBlock()
 {
     Dxf_BLOCK block;
-    block.type = Dxf_BaseEntity::Type::Block;
     m_currentBlock = &block;
     auto _ = gsl::finally([=]{ m_currentBlock = nullptr; });
     while (!m_ifs.eof()) {
-        get_line();
+        getLine();
         const int n = stringToInt(m_str, StringToErrorMode::ReturnErrorValue);
         if (isStringToErrorValue(n)) {
             this->ReportError_readInteger("DXF::ReadBlock()");
             return false;
         }
 
-        get_line();
+        getLine();
         switch (n) {
         case 0: {
             auto itHandler = m_mapEntityHandler.find(m_str);
             if (itHandler != m_mapEntityHandler.cend()) {
-                const auto& fn = itHandler->second;
+                const auto& fnEntityHandler = itHandler->second;
                 bool okRead = false;
                 try {
-                    okRead = fn();
+                    okRead = fnEntityHandler();
                 } catch (const std::runtime_error& err) {
                     this->ReportError(err.what());
                 }
@@ -1096,6 +1051,15 @@ bool CDxfRead::ReadBlock()
         case 10: case 20: case 30:
             this->handleCoordCode(n, &block.basePoint);
             break;
+        case 70:
+            block.flags = stringToUnsigned(m_str);
+            break;
+        case 1:
+            block.xrefPathName = this->cacheString(m_str);
+            break;
+        case 4:
+            block.description = this->cacheString(m_str);
+            break;
         default:
             break;
         }
@@ -1104,11 +1068,30 @@ bool CDxfRead::ReadBlock()
     return false;
 }
 
-void CDxfRead::get_line()
+bool CDxfRead::ReadSection()
 {
-    if (!m_unused_line.empty()) {
-        m_str = m_unused_line;
-        m_unused_line.clear();
+    getLine();
+    getLine();
+    return true;
+}
+
+bool CDxfRead::ReadTable()
+{
+    getLine();
+    getLine();
+    return true;
+}
+
+bool CDxfRead::ReadEndSec()
+{
+    return true;
+}
+
+void CDxfRead::getLine()
+{
+    if (!m_unusedLine.empty()) {
+        m_str = m_unusedLine;
+        m_unusedLine.clear();
         return;
     }
 
@@ -1127,18 +1110,18 @@ void CDxfRead::get_line()
     m_str.erase(m_str.begin(), itNonSpace);
 }
 
-void CDxfRead::put_line(const std::string& value)
+void CDxfRead::putLine(const std::string& value)
 {
-    m_unused_line = value;
+    m_unusedLine = value;
 }
 
 bool CDxfRead::ReadInsUnits()
 {
-    get_line(); // Skip to next line.
-    get_line(); // Skip to next line.
+    getLine(); // Skip to next line.
+    getLine(); // Skip to next line.
     const int n = stringToInt(m_str, StringToErrorMode::ReturnErrorValue);
     if (!isStringToErrorValue(n)) {
-        m_eUnits = static_cast<eDxfUnits_t>(n);
+        m_unit = static_cast<DxfUnit>(n);
         return true;
     }
     else {
@@ -1149,8 +1132,8 @@ bool CDxfRead::ReadInsUnits()
 
 bool CDxfRead::ReadMeasurement()
 {
-    get_line();
-    get_line();
+    getLine();
+    getLine();
     const int n = stringToInt(m_str, StringToErrorMode::ReturnErrorValue);
     if (n == 0)
         m_measurement_inch = true;
@@ -1162,7 +1145,7 @@ bool CDxfRead::ReadLayer()
 {
     Dxf_LAYER layer;
     while (!m_ifs.eof()) {
-        get_line();
+        getLine();
         const int n = stringToInt(m_str, StringToErrorMode::ReturnErrorValue);
         if (n == 0) {
             if (layer.name.empty()) {
@@ -1179,7 +1162,7 @@ bool CDxfRead::ReadLayer()
             return false;
         }
 
-        get_line();
+        getLine();
         switch (n) {
         case 2:
             layer.name = this->cacheString(m_str);
@@ -1205,7 +1188,7 @@ bool CDxfRead::ReadStyle()
 {
     Dxf_STYLE style;
     while (!m_ifs.eof()) {
-        get_line();
+        getLine();
         const int n = stringToInt(m_str, StringToErrorMode::ReturnErrorValue);
         if (n == 0) {
             if (style.name.empty()) {
@@ -1222,7 +1205,7 @@ bool CDxfRead::ReadStyle()
             return false;
         }
 
-        get_line();
+        getLine();
         switch (n) {
         case 2:
             style.name = this->cacheString(m_str);
@@ -1266,23 +1249,26 @@ bool CDxfRead::ReadAcadVer()
         "AC1032"
     };
 
-    assert(VersionNames.size() == RNewer - ROlder - 1);
-    get_line();
-    get_line();
+    assert(
+        VersionNames.size()
+        == (static_cast<int>(DxfVersion::RNewer) - static_cast<int>(DxfVersion::ROlder) - 1)
+    );
+    getLine();
+    getLine();
     auto first = VersionNames.cbegin();
     auto last = VersionNames.cend();
     auto found = std::lower_bound(first, last, m_str);
     if (found == last) {
-        m_version = RNewer;
+        m_version = DxfVersion::RNewer;
     }
     else if (*found == m_str) {
-        m_version = (eDXFVersion_t)(std::distance(first, found) + (ROlder + 1));
+        m_version = static_cast<DxfVersion>(std::distance(first, found) + (static_cast<int>(DxfVersion::ROlder) + 1));
     }
     else if (found == first) {
-        m_version = ROlder;
+        m_version = DxfVersion::ROlder;
     }
     else {
-        m_version = RUnknown;
+        m_version = DxfVersion::RUnknown;
     }
 
     return ResolveEncoding();
@@ -1290,9 +1276,9 @@ bool CDxfRead::ReadAcadVer()
 
 bool CDxfRead::ReadDwgCodePage()
 {
-    get_line();
-    get_line();
-    m_CodePage = m_str;
+    getLine();
+    getLine();
+    m_codePage = m_str;
 
     return ResolveEncoding();
 }
@@ -1303,18 +1289,18 @@ bool CDxfRead::ResolveEncoding()
     // See https://ezdxf.readthedocs.io/en/stable/dxfinternals/fileencoding.html#
     //
 
-    if (m_version >= R2007) { // Note this does not include RUnknown, but does include RLater
+    if (m_version >= DxfVersion::R2007) { // Note this does not include RUnknown, but does include RLater
         return this->setSourceEncoding("UTF8");
     }
     else {
-        std::transform(m_CodePage.cbegin(), m_CodePage.cend(), m_CodePage.begin(), [](char c) {
+        std::transform(m_codePage.cbegin(), m_codePage.cend(), m_codePage.begin(), [](char c) {
             return std::toupper(c, std::locale::classic());
         });
         // ANSI_1252 by default if $DWGCODEPAGE is not set
-        if (m_CodePage.empty())
-            m_CodePage = "ANSI_1252";
+        if (m_codePage.empty())
+            m_codePage = "ANSI_1252";
 
-        return this->setSourceEncoding(m_CodePage);
+        return this->setSourceEncoding(m_codePage);
     }
 }
 
@@ -1357,7 +1343,7 @@ void CDxfRead::read()
     m_stringPools.clear();
     m_stringCache.clear();
 
-    m_CodePage.clear();
+    m_codePage.clear();
 
     m_points.clear();
     m_arcs.clear();
@@ -1394,7 +1380,7 @@ void CDxfRead::read()
     mapHeaderVarHandler.insert({ "$ACADVER", [=]{ return ReadAcadVer(); } });
     mapHeaderVarHandler.insert({ "$DWGCODEPAGE", [=]{ return ReadDwgCodePage(); } });
 
-    get_line();
+    getLine();
 
     ScopedCLocale _(LC_NUMERIC);
     while (!m_ifs.eof()) {
@@ -1410,9 +1396,9 @@ void CDxfRead::read()
         }
 
         if (m_str == "0") {
-            get_line();
+            getLine();
             if (m_str == "0")
-                get_line(); // Skip again
+                getLine(); // Skip again
 
             auto itHandler = m_mapEntityHandler.find(m_str);
             if (itHandler != m_mapEntityHandler.cend()) {
@@ -1442,7 +1428,7 @@ void CDxfRead::read()
             }
         }
 
-        get_line();
+        getLine();
     }
 }
 
