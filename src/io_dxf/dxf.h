@@ -20,7 +20,6 @@
 #include <unordered_set>
 #include <string>
 #include <string_view>
-#include <variant>
 #include <vector>
 #include <type_traits>
 
@@ -36,6 +35,7 @@ public:
     double mm(double value) const;
 
     const Dxf_BLOCK* findBlock(DxfStringRef name) const;
+    const Dxf_LAYER* findLayer(DxfStringRef name) const;
     const Dxf_STYLE* findStyle(DxfStringRef name) const;
 
     void read();
@@ -110,8 +110,8 @@ private:
         std::string_view entityTypeName
     );
 
-    template<typename ENTITY_VALUE, typename ENTITY>
-    void addEntity(ENTITY&& entity, std::vector<ENTITY_VALUE>& entityStore);
+    template<typename EntityValue, typename Entity>
+    void addEntity(Entity&& entity, std::vector<EntityValue>& entityStore);
 
     DxfStringRef cacheString(const std::string& str, bool* cacheHit = nullptr);
     std::list<std::string> m_stringPools;
@@ -191,11 +191,11 @@ void CDxfRead::handleVectorCoordCode(int n, std::vector<DxfCoords>* ptrVecCoords
     this->handleCoordCode<XCode, YCode, ZCode>(n, &ptrVecCoords->back());
 }
 
-template<typename ENTITY_VALUE, typename ENTITY>
-void CDxfRead::addEntity(ENTITY&& entity, std::vector<ENTITY_VALUE>& entityStore)
+template<typename EntityValue, typename Entity>
+void CDxfRead::addEntity(Entity&& entity, std::vector<EntityValue>& entityStore)
 {
-    static_assert(std::is_constructible_v<ENTITY_VALUE, ENTITY&&>);
-    entityStore.push_back(std::forward<ENTITY>(entity));
+    static_assert(std::is_constructible_v<EntityValue, Entity&&>);
+    entityStore.push_back(std::forward<Entity>(entity));
     if (m_currentBlock)
         m_currentBlock->entities.push_back(std::cref(entityStore.back()));
     else

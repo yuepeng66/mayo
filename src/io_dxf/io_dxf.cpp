@@ -28,6 +28,7 @@
 #include <BRepBuilderAPI_MakeVertex.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
+#include <BRepPrimAPI_MakePrism.hxx>
 #include <BRep_Builder.hxx>
 #include <BSplCLib.hxx>
 #include <Font_BRepTextBuilder.hxx>
@@ -91,6 +92,11 @@ const Enumeration& systemFontNames()
     return fontNames;
 }
 
+gp_Pnt toOccPnt(const DxfCoords& coords)
+{
+    return { coords.x, coords.y, coords.z };
+}
+
 gp_Vec toOccVec(const DxfCoords& coords)
 {
     return { coords.x, coords.y, coords.z };
@@ -98,8 +104,7 @@ gp_Vec toOccVec(const DxfCoords& coords)
 
 gp_Dir toOccDir(const DxfCoords& coords, const gp_Dir& defaultDir = gp::DZ())
 {
-    using namespace MathUtils;
-    if (fuzzyIsNull(coords.x) && fuzzyIsNull(coords.y) && fuzzyIsNull(coords.z))
+    if (!std::isfinite(coords.x) || !std::isfinite(coords.y) || !std::isfinite(coords.z))
         return defaultDir;
 
     const gp_Vec v = toOccVec(coords);
@@ -109,73 +114,117 @@ gp_Dir toOccDir(const DxfCoords& coords, const gp_Dir& defaultDir = gp::DZ())
     return v;
 }
 
+struct Placement {
+    gp_Ax2 ax2;
+    gp_Dir u;
+    gp_Dir v;
+    gp_Dir w;
+};
 
-// Construction base OCS (u,v,w) stable numériquement
-gp_Ax2 makeOcs(const DxfCoords& normal, const gp_Pnt& originWcs = gp::Origin())
+std::pair<gp_Dir, gp_Dir> makeOcsFrameUV(const gp_Dir& w)
 {
-    const gp_Dir w = toOccDir(normal);
-    // Règle stable: si |w.Z| < ~sqrt(1/2), prendre a = (0,0,1), sinon a = (1,0,0)
+    // Vecteur "secours" non colinéaire (règle stable)
     gp_Dir a = (std::abs(w.Z()) < 0.7071067811865476) ? gp::DZ() : gp::DX();
     gp_Vec uvec = a ^ gp_Vec(w); // a × w
     if (uvec.SquareMagnitude() <= Precision::SquareConfusion()) {
         a = gp::DY();
         uvec = a ^ gp_Vec(w);
     }
-
-    //return gp_Ax3(originWcs, uvec, w ^ uvec);
-    return {};
+    const gp_Dir u{uvec};
+    const gp_Dir v{gp_Vec(w) ^ gp_Vec(u)}; // w × u
+    return {u, v};
 }
 
-class DxfReadLib {
-public:
-    using stringref = std::string_view;
 
-    using HeaderVarValue = std::variant<
-        std::monostate,
-        bool,
-        int,       // Group codes: 70
-        double,    // Group codes: 40
-        stringref, // Group codes: 1, 2, 3
-        DxfCoords  // Group codes: 10+20+30
-    >;
+Placement makePlacementFromOcs(
+        const DxfCoords& centerOcs, const DxfCoords& extrusionDir, const gp_Pnt& originWcs = gp::Origin()
+    )
+{
+    Placement pl;
+    pl.w = toOccDir(extrusionDir);
+    std::tie(pl.u, pl.v) = makeOcsFrameUV(pl.w);
+    const gp_Pnt cw = originWcs.Translated(
+        gp_Vec{pl.u} * centerOcs.x + gp_Vec{pl.v} * centerOcs.y + gp_Vec{pl.w} * centerOcs.z
+    );
+    pl.ax2 = gp_Ax2{cw, pl.w, pl.u}; // Z=w, X=u → orientation déterministe
+    return pl;
+}
 
-    HeaderVarValue headerVarValue(stringref name) const;
+// Normalize angle `a` in degrees within [0,360)
+double normalizeAngleDeg(double a)
+{
+    double r = std::fmod(a, 360.0);
+    if (r < 0.0)
+        r += 360.0;
 
-    void read();
+    return r;
+}
 
-};
+// Point on circle from OCS angle(radians)
+// P(θ) = C + R*(cosθ * u + sinθ * v)
+gp_Pnt pointOnCircle(const gp_Pnt& C, double R, double theta, const gp_Dir& u, const gp_Dir& v)
+{
+    return C.Translated(gp_Vec{u} * (R * std::cos(theta)) + gp_Vec{v} * (R * std::sin(theta)));
+}
+
+TopoDS_Shape makeExtrusionShape(const TopoDS_Shape& shape, double thickness, const gp_Dir& extrusionDir)
+{
+    if (std::abs(thickness) > Precision::Confusion()) {
+        const gp_Vec h = gp_Vec{extrusionDir} * thickness;
+        return BRepPrimAPI_MakePrism(shape, h).Shape();
+    }
+    else {
+        return shape;
+    }
+}
 
 } // namespace
 
 class DxfReader::Internal : public CDxfRead {
-private:
-    Messenger* m_messenger = nullptr;
-    DxfReader::Parameters m_params;
-    TaskProgress* m_progress = nullptr;
-    std::uintmax_t m_fileSize = 0;
-    std::uintmax_t m_fileReadSize = 0;
-    Resource_FormatType m_srcEncoding = Resource_ANSI;
+public:
+    Internal(const FilePath& filepath, TaskProgress* progress = nullptr);
+
+    void setTargetDocument(const DocumentPtr& doc) { m_targetDoc = doc; }
+    void setMessenger(Messenger* messenger) { m_messenger = messenger; }
+    void setParameters(const DxfReader::Parameters& params) { m_params = params; }
+
+    void ReportError(const std::string& msg) override;
+
+    TopoDS_Shape createShape(const Dxf_3DFACE& face);
+    TopoDS_Shape createShape(const Dxf_ARC& arc);
+    TopoDS_Shape createShape(const Dxf_CIRCLE& circle);
+    TopoDS_Shape createShape(const Dxf_ELLIPSE& ellipse);
+    void createShape(const Dxf_INSERT& insert);
+    void createShape(const Dxf_LINE& line);
+    void createShape(const Dxf_LWPOLYLINE& polyline);
+    void createShape(const Dxf_MTEXT& mtext);
+    void createShape(const Dxf_POINT& point);
+    void createShape(const Dxf_POLYLINE& polyline);
+    void createShape(const Dxf_SOLID& solid);
+    void createShape(const Dxf_SPLINE& spline);
+    void createShape(const Dxf_TEXT& text);
+
+    static OccHandle<Geom_BSplineCurve> createSplineFromPolesAndKnots(const Dxf_SPLINE& spline);
+    static OccHandle<Geom_BSplineCurve> createInterpolationSpline(const Dxf_SPLINE& spline);
+
+    gp_Pnt toPnt(const DxfCoords& coords) const;
+    void addShape(const TopoDS_Shape& shape, const Dxf_BaseEntity& srcEntity);
+
+    static TopoDS_Face makeFace(const Dxf_QuadBase& quad);
 
 protected:
     void getLine() override;
     bool setSourceEncoding(const std::string& codepage) override;
     std::string toUtf8(const std::string& strSource) override;
 
-public:
-    Internal(const FilePath& filepath, TaskProgress* progress = nullptr);
-
-    void setMessenger(Messenger* messenger) { m_messenger = messenger; }
-    void setParameters(const DxfReader::Parameters& params) { m_params = params; }
-
-    void ReportError(const std::string& msg) override;
-
-    static OccHandle<Geom_BSplineCurve> createSplineFromPolesAndKnots(const Dxf_SPLINE& spline);
-    static OccHandle<Geom_BSplineCurve> createInterpolationSpline(const Dxf_SPLINE& spline);
-
-    gp_Pnt toPnt(const DxfCoords& coords) const;
-    void addShape(const TopoDS_Shape& shape);
-
-    TopoDS_Face makeFace(const Dxf_QuadBase& quad) const;
+private:
+    DocumentPtr m_targetDoc;
+    Messenger* m_messenger = nullptr;
+    DxfReader::Parameters m_params;
+    TaskProgress* m_progress = nullptr;
+    std::uintmax_t m_fileSize = 0;
+    std::uintmax_t m_fileReadSize = 0;
+    Resource_FormatType m_srcEncoding = Resource_ANSI;
 };
 
 class DxfReader::Properties : public PropertyGroup {
@@ -222,6 +271,7 @@ TDF_LabelSequence DxfReader::transfer(DocumentPtr doc, TaskProgress* progress)
     if (!m_internal)
         return {};
 
+    m_internal->setTargetDocument(doc);
     TDF_LabelSequence seqLabel;
     OccHandle<XCAFDoc_ShapeTool> shapeTool = doc->xcaf().shapeTool();
     OccHandle<XCAFDoc_ColorTool> colorTool = doc->xcaf().colorTool();
@@ -259,9 +309,23 @@ TDF_LabelSequence DxfReader::transfer(DocumentPtr doc, TaskProgress* progress)
 
     for (const Dxf_EntityVariant& entity : m_internal->allEntities()) {
         std::visit(Cpp::Overloaded{
-
-        });
+            [](std::monostate) {},
+            [=](std::reference_wrapper<const Dxf_3DFACE> obj) { m_internal->createShape(obj); },
+            [=](std::reference_wrapper<const Dxf_ARC> obj) { m_internal->createShape(obj); },
+            [=](std::reference_wrapper<const Dxf_CIRCLE> obj) { m_internal->createShape(obj); },
+            [=](std::reference_wrapper<const Dxf_ELLIPSE> obj) { m_internal->createShape(obj); },
+            [=](std::reference_wrapper<const Dxf_INSERT> obj) { m_internal->createShape(obj); },
+            [=](std::reference_wrapper<const Dxf_LINE> obj) { m_internal->createShape(obj); },
+            [=](std::reference_wrapper<const Dxf_LWPOLYLINE> obj) { m_internal->createShape(obj); },
+            [=](std::reference_wrapper<const Dxf_MTEXT> obj) { m_internal->createShape(obj); },
+            [=](std::reference_wrapper<const Dxf_POINT> obj) { m_internal->createShape(obj); },
+            [=](std::reference_wrapper<const Dxf_POLYLINE> obj) { m_internal->createShape(obj); },
+            [=](std::reference_wrapper<const Dxf_SOLID> obj) { m_internal->createShape(obj); },
+            [=](std::reference_wrapper<const Dxf_SPLINE> obj) { m_internal->createShape(obj); },
+            [=](std::reference_wrapper<const Dxf_TEXT> obj) { m_internal->createShape(obj); }
+        }, entity);
     }
+
 
 
     int iShape = 0;
@@ -664,64 +728,6 @@ void DxfReader::Internal::OnReadMText(const Dxf_MTEXT& text)
 }
 
 // Excerpted from FreeCad/src/Mod/Import/App/ImpExpDxf
-void DxfReader::Internal::OnReadArc(const DxfCoords& s, const DxfCoords& e, const DxfCoords& c, bool dir, bool /*hidden*/)
-{
-    const gp_Pnt p0 = this->toPnt(s);
-    const gp_Pnt p1 = this->toPnt(e);
-    const gp_Dir up = dir ? gp::DZ() : -gp::DZ();
-    const gp_Pnt pc = this->toPnt(c);
-    const gp_Circ circle(gp_Ax2(pc, up), p0.Distance(pc));
-    if (circle.Radius() > 0) {
-        const TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(circle, p0, p1);
-        this->addShape(edge);
-    }
-    else {
-        m_messenger->emitWarning("DxfReader - Ignore degenerate arc of circle");
-    }
-}
-
-// Excerpted from FreeCad/src/Mod/Import/App/ImpExpDxf
-void DxfReader::Internal::OnReadCircle(const Dxf_CIRCLE& circle)
-{
-
-    const gp_Dir extDir = toOccDir(circle.extrusionDirection);
-    const gp_Pnt pc = this->toPnt(circle.centerPoint);
-    const gp_Circ circle(gp_Ax2(pc, extDir), circle.radius);
-    if (circle.Radius() > 0) {
-        const TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(circle);
-        this->addShape(edge);
-    }
-    else {
-        m_messenger->emitWarning("DxfReader - Ignore degenerate circle");
-    }
-}
-
-// Excerpted from FreeCad/src/Mod/Import/App/ImpExpDxf
-void DxfReader::Internal::OnReadEllipse(
-        const DxfCoords& c,
-        double major_radius, double minor_radius,
-        double rotation,
-        double /*start_angle*/, double /*end_angle*/,
-        bool dir
-    )
-{
-    const gp_Dir up = dir ? gp::DZ() : -gp::DZ();
-    const gp_Pnt pc = this->toPnt(c);
-    gp_Elips ellipse(
-                gp_Ax2(pc, up),
-                major_radius * m_params.scaling,
-                minor_radius * m_params.scaling);
-    ellipse.Rotate(gp_Ax1(pc, up), rotation);
-    if (ellipse.MinorRadius() > 0) {
-        const TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(ellipse);
-        this->addShape(edge);
-    }
-    else {
-        m_messenger->emitWarning("DxfReader - Ignore degenerate ellipse");
-    }
-}
-
-// Excerpted from FreeCad/src/Mod/Import/App/ImpExpDxf
 void DxfReader::Internal::OnReadSpline(const Dxf_SPLINE& spline)
 {
     // https://documentation.help/AutoCAD-DXF/WS1a9193826455f5ff18cb41610ec0a2e719-79e1.htm
@@ -841,26 +847,99 @@ void DxfReader::Internal::OnReadSolid(const Dxf_SOLID& solid)
     }
 }
 
-void DxfReader::Internal::OnRead3dFace(const Dxf_3DFACE& face)
+TopoDS_Shape DxfReader::Internal::createShape(const Dxf_3DFACE& face)
 {
     try {
-        const TopoDS_Face brepFace = makeFace(face);
-        if (!brepFace.IsNull())
-            this->addShape(brepFace);
+        return makeFace(face);
     }
     catch (...) {
-        m_messenger->emitError("OnReadFace() failed");
+        m_messenger->emitError("createShape(3DFACE) failed");
     }
+}
+
+TopoDS_Shape DxfReader::Internal::createShape(const Dxf_ARC& arc)
+{
+    if (arc.radius <= Precision::Confusion()) {
+        m_messenger->emitError("ARC radius is null or degenerated");
+        return {};
+    }
+
+    const Placement pl = makePlacementFromOcs(arc.centerPoint, arc.extrusionDirection);
+
+    const gp_Circ circ{pl.ax2, arc.radius};
+
+    const double a1d = normalizeAngleDeg(arc.startAngle);
+    const double a2d = normalizeAngleDeg(arc.endAngle)
+    if (std::abs(a1d - a2d) <= Precision::Angular())
+        return {};
+
+    const double a1 = MathUtils::degreeToRadian(a1d);
+    const double a2 = MathUtils::degreeToRadian(a2d);
+
+    const gp_Pnt& c = pl.ax2.Location();
+    const gp_Pnt p1 = pointOnCircle(c, arc.radius, a1, pl.u, pl.v);
+    const gp_Pnt p2 = pointOnCircle(c, arc.radius, a2, pl.u, pl.v);
+    return makeExtrusionShape(BRepBuilderAPI_MakeEdge(circ, p1, p2), arc.thickness, pl.w);
+}
+
+TopoDS_Shape DxfReader::Internal::createShape(const Dxf_CIRCLE& circle)
+{
+    if (arc.radius <= Precision::Confusion()) {
+        m_messenger->emitError("CIRCLE radius is null or degenerated");
+        return {};
+    }
+
+    const Placement pl = makePlacementFromOcs(circle.centerPoint, circle.extrusionDirection);
+    const gp_Circ circ{pl.ax2, circle.radius};
+    return makeExtrusionShape(BRepBuilderAPI_MakeEdge(circ), circle.thickness, pl.w);
+}
+
+TopoDS_Shape DxfReader::Internal::createShape(const Dxf_ELLIPSE& ellipse)
+{
+    if (ellipse.ratioMinorMajorAxis <= Precision::Confusion()) {
+        m_messenger->emitError("ELLIPSE ratio is null or degenerated");
+        return {};
+    }
+
+    Placement pl = makePlacementFromOcs(ellipse.centerPoint, ellipse.extrusionDirection);
+
+    const gp_Vec majorw =
+        gp_Vec{pl.u}*ellipse.majorAxisEndPoint.x
+        + gp_Vec{pl.v}*ellipse.majorAxisEndPoint.y
+        + gp_Vec{pl.w}*ellipse.majorAxisEndPoint.z
+    ;
+    const double rmajor = majorw.Magnitude();
+    if (rmajor <= Precision::Confusion()) {
+        m_messenger->emitError("ELLIPSE major axis is null");
+        return {};
+    }
+
+    const double rminor = ellipse.ratioMinorMajorAxis * rmajor;
+    if (rminor <= Precision::Confusion()) {
+        m_messenger->emitError("ELLIPSE minor axis is null");
+        return {};
+    }
+
+    pl.ax2.SetXDirection(gp_Dir{majorw});
+
+    const gp_Elips elips(pl.ax2, rmajor, rminor);
+
+    // Build edge, complete or partial
+    TopoDS_Edge edge;
+    const double u1 = ellipse.startParam;
+    const double u2 = ellipse.endParam;
+
+    if (std::abs(u1 - u2) <= Precision::Angular())
+        edge = BRepBuilderAPI_MakeEdge(elips);
+    else
+        edge = BRepBuilderAPI_MakeEdge(elips, u1, u2);
+
+    return makeExtrusionShape(BRepBuilderAPI_MakeEdge(elips), ellipse.thickness, pl.w);
 }
 
 void DxfReader::Internal::ReportError(const std::string& msg)
 {
     m_messenger->emitError(msg);
-}
-
-void DxfReader::Internal::AddGraphics() const
-{
-    // Nothing
 }
 
 gp_Pnt DxfReader::Internal::toPnt(const DxfCoords& coords) const
@@ -877,8 +956,36 @@ gp_Pnt DxfReader::Internal::toPnt(const DxfCoords& coords) const
     return gp_Pnt{sp1, sp2, sp3};
 }
 
-void DxfReader::Internal::addShape(const TopoDS_Shape& shape)
+void DxfReader::Internal::addShape(const TopoDS_Shape& shape, const Dxf_BaseEntity& srcEntity)
 {
+    const Dxf_LAYER* layer = m_internal->findLayer(srcEntity.layerName);
+    DxfColorIndex colorId = srcEntity.colorId;
+    if (colorId == dxfColorByLayer && layer)
+        colorId = layer->colorId;
+
+    TDF_Label layerLabel;
+    TopoDS_Shape layerShape;
+    if (layer) {
+        layerLabel = Cpp::findValue(srcEntity.layerName, m_mapOccLayerLabel);
+        if (layerLabel.IsNull())
+            layerLabel = m_targetDoc->xcaf().layerTool()->AddLayer(to_OccExtString(srcEntity.layerName));
+
+        layerShape = Cpp::findValue(srcEntity.layerName, m_mapOccLayerShape);
+        if (layerShape.IsNull())
+            layerShape = BRepUtils::makeEmptyCompound();
+    }
+
+    if (layerShape) {
+        BRepUtils::addShape(&layerShape, shape);
+    }
+
+    // TODO Handle color
+
+    if (layerLabel)
+        m_targetDoc->xcaf().layerTool()->SetLayer();
+
+    // BRepUtils::addShape(&comp, entity.shape);
+
     const Entity newEntity{ m_ColorIndex, shape };
     const std::string layerName = this->LayerName();
     auto itFound = m_layers.find(layerName);
@@ -892,12 +999,12 @@ void DxfReader::Internal::addShape(const TopoDS_Shape& shape)
     }
 }
 
-TopoDS_Face DxfReader::Internal::makeFace(const Dxf_QuadBase& quad) const
+TopoDS_Face DxfReader::Internal::makeFace(const Dxf_QuadBase& quad)
 {
-    const gp_Pnt p1 = this->toPnt(quad.corner1);
-    const gp_Pnt p2 = this->toPnt(quad.corner2);
-    const gp_Pnt p3 = this->toPnt(quad.corner3);
-    const gp_Pnt p4 = this->toPnt(quad.corner4);
+    const gp_Pnt p1 = toOccPnt(quad.corner1);
+    const gp_Pnt p2 = toOccPnt(quad.corner2);
+    const gp_Pnt p3 = toOccPnt(quad.corner3);
+    const gp_Pnt p4 = toOccPnt(quad.corner4);
 
     const double pntTolerance = Precision::Confusion();
     if (p1.IsEqual(p2, pntTolerance) || p1.IsEqual(p3, pntTolerance) || p2.IsEqual(p3, pntTolerance))

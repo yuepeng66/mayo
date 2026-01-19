@@ -47,6 +47,16 @@ private:
     const char* m_savedLocale = nullptr;
 };
 
+template<typename T>
+const T* findObjectByName(DxfStringRef name, const std::unordered_map<DxfStringRef, const T*>& map)
+{
+    if (name.empty())
+        return nullptr;
+
+    auto it = map.find(name);
+    return it != map.cend() ? it->second : nullptr;
+}
+
 } // namespace
 
 namespace DxfPrivate {
@@ -230,20 +240,17 @@ double CDxfRead::mm(double value) const
 
 const Dxf_BLOCK* CDxfRead::findBlock(DxfStringRef name) const
 {
-    if (name.empty())
-        return nullptr;
+    return findObjectByName(name, m_mapBlock);
+}
 
-    auto itFound = m_mapBlock.find(name);
-    return itFound != m_mapBlock.cend() ? itFound->second : nullptr;
+const Dxf_LAYER* CDxfRead::findLayer(DxfStringRef name) const
+{
+    return findObjectByName(name, m_mapLayer);
 }
 
 const Dxf_STYLE* CDxfRead::findStyle(DxfStringRef name) const
 {
-    if (name.empty())
-        return nullptr;
-
-    auto itFound = m_mapStyle.find(name);
-    return itFound != m_mapStyle.cend() ? itFound->second : nullptr;
+    return findObjectByName(name, m_mapStyle);
 }
 
 bool CDxfRead::readEntity(
