@@ -28,6 +28,7 @@
 #include <BRepBuilderAPI_MakeVertex.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
+#include <BRepBuilderAPI_GTransform.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
 #include <BRep_Builder.hxx>
 #include <BSplCLib.hxx>
@@ -114,25 +115,30 @@ gp_Dir toOccDir(const DxfCoords& coords, const gp_Dir& defaultDir = gp::DZ())
     return v;
 }
 
-struct Placement {
-    gp_Ax2 ax2;
+struct Frame {
     gp_Dir u;
     gp_Dir v;
     gp_Dir w;
 };
 
-std::pair<gp_Dir, gp_Dir> makeOcsFrameUV(const gp_Dir& w)
+struct Placement {
+    gp_Ax2 ax2;
+    Frame frame;
+};
+
+Frame makeOcsFrame(const gp_Dir& w)
 {
-    // Vecteur "secours" non colinéaire (règle stable)
+    // Fallback vector(numerically robust: (≈cos 45°))
     gp_Dir a = (std::abs(w.Z()) < 0.7071067811865476) ? gp::DZ() : gp::DX();
     gp_Vec uvec = a ^ gp_Vec(w); // a × w
     if (uvec.SquareMagnitude() <= Precision::SquareConfusion()) {
         a = gp::DY();
         uvec = a ^ gp_Vec(w);
     }
+
     const gp_Dir u{uvec};
-    const gp_Dir v{gp_Vec(w) ^ gp_Vec(u)}; // w × u
-    return {u, v};
+    const gp_Dir v{gp_Vec{w} ^ gp_Vec{u}}; // w × u
+    return {u, v, w};
 }
 
 
@@ -141,12 +147,13 @@ Placement makePlacementFromOcs(
     )
 {
     Placement pl;
-    pl.w = toOccDir(extrusionDir);
-    std::tie(pl.u, pl.v) = makeOcsFrameUV(pl.w);
+    pl.frame = makeOcsFrame(toOccDir(extrusionDir));
     const gp_Pnt cw = originWcs.Translated(
-        gp_Vec{pl.u} * centerOcs.x + gp_Vec{pl.v} * centerOcs.y + gp_Vec{pl.w} * centerOcs.z
+        gp_Vec{pl.frame.u} * centerOcs.x
+        + gp_Vec{pl.frame.v} * centerOcs.y
+        + gp_Vec{pl.frame.w} * centerOcs.z
     );
-    pl.ax2 = gp_Ax2{cw, pl.w, pl.u}; // Z=w, X=u → orientation déterministe
+    pl.ax2 = gp_Ax2{cw, pl.frame.w, pl.frame.u}; // Z=w, X=u → déterministic orientation
     return pl;
 }
 
@@ -178,6 +185,28 @@ TopoDS_Shape makeExtrusionShape(const TopoDS_Shape& shape, double thickness, con
     }
 }
 
+
+// Tests if `scale' is uniform(isotropic)
+bool isUniformScale(const DxfScale& scale)
+{
+    return MathUtils::fuzzyEqual(scale.x, scale.y) && MathUtils::fuzzyEqual(scale.y, scale.z);
+}
+
+
+// OCS point -> WCS(with ⟨u,v,w⟩ frame)
+gp_Pnt ocsPointToWcs(const DxfCoords& pnt, const Frame& frame)
+{
+    return gp::Origin().Translated(
+        gp_Vec{frame.u}*pnt.x + gp_Vec{frame.v}*pnt.y + gp_Vec{frame.w}*pnt.z
+    );
+}
+
+// OCS vector -> WCS(with ⟨u,v,w⟩ frame)
+gp_Vec ocsVecToWcs(const DxfCoords& vec, const Frame& frame)
+{
+    return gp_Vec{frame.u}*vec.x + gp_Vec{frame.v}*vec.y + gp_Vec{frame.w}*vec.z;
+}
+
 } // namespace
 
 class DxfReader::Internal : public CDxfRead {
@@ -194,7 +223,7 @@ public:
     TopoDS_Shape createShape(const Dxf_ARC& arc);
     TopoDS_Shape createShape(const Dxf_CIRCLE& circle);
     TopoDS_Shape createShape(const Dxf_ELLIPSE& ellipse);
-    void createShape(const Dxf_INSERT& insert);
+    TopoDS_Shape createShape(const Dxf_INSERT& insert);
     void createShape(const Dxf_LINE& line);
     void createShape(const Dxf_LWPOLYLINE& polyline);
     void createShape(const Dxf_MTEXT& mtext);
@@ -212,6 +241,23 @@ public:
 
     static TopoDS_Face makeFace(const Dxf_QuadBase& quad);
 
+    static TopoDS_Shape createBlockShape(
+            const Dxf_BLOCK& block,
+            const std::function<TopoDS_Shape(const Dxf_EntityVariant&)>& makeShape
+        )
+    {
+        TopoDS_Compound content = BRepUtils::makeEmptyCompound();
+        for (const Dxf_EntityVariant& entityVar : block.entities)
+            BRepUtils::addShape(&content, makeShape(entityVar));
+
+        return content;
+    }
+
+    TopoDS_Shape findOrCreateBlockShape(const Dxf_BLOCK& block)
+    {
+        return {};
+    }
+
 protected:
     void getLine() override;
     bool setSourceEncoding(const std::string& codepage) override;
@@ -225,6 +271,7 @@ private:
     std::uintmax_t m_fileSize = 0;
     std::uintmax_t m_fileReadSize = 0;
     Resource_FormatType m_srcEncoding = Resource_ANSI;
+    std::unordered_map<const Dxf_BLOCK*, TopoDS_Shape> m_mapBlockShape;
 };
 
 class DxfReader::Properties : public PropertyGroup {
@@ -869,7 +916,7 @@ TopoDS_Shape DxfReader::Internal::createShape(const Dxf_ARC& arc)
     const gp_Circ circ{pl.ax2, arc.radius};
 
     const double a1d = normalizeAngleDeg(arc.startAngle);
-    const double a2d = normalizeAngleDeg(arc.endAngle)
+    const double a2d = normalizeAngleDeg(arc.endAngle);
     if (std::abs(a1d - a2d) <= Precision::Angular())
         return {};
 
@@ -885,7 +932,7 @@ TopoDS_Shape DxfReader::Internal::createShape(const Dxf_ARC& arc)
 TopoDS_Shape DxfReader::Internal::createShape(const Dxf_CIRCLE& circle)
 {
     if (arc.radius <= Precision::Confusion()) {
-        m_messenger->emitError("CIRCLE radius is null or degenerated");
+        m_messenger->emitError("CIRCLE radius is null or quasi null");
         return {};
     }
 
@@ -897,26 +944,26 @@ TopoDS_Shape DxfReader::Internal::createShape(const Dxf_CIRCLE& circle)
 TopoDS_Shape DxfReader::Internal::createShape(const Dxf_ELLIPSE& ellipse)
 {
     if (ellipse.ratioMinorMajorAxis <= Precision::Confusion()) {
-        m_messenger->emitError("ELLIPSE ratio is null or degenerated");
+        m_messenger->emitError("ELLIPSE ratio is null or quasi null");
         return {};
     }
 
     Placement pl = makePlacementFromOcs(ellipse.centerPoint, ellipse.extrusionDirection);
 
     const gp_Vec majorw =
-        gp_Vec{pl.u}*ellipse.majorAxisEndPoint.x
-        + gp_Vec{pl.v}*ellipse.majorAxisEndPoint.y
-        + gp_Vec{pl.w}*ellipse.majorAxisEndPoint.z
+        gp_Vec{pl.u} * ellipse.majorAxisEndPoint.x
+        + gp_Vec{pl.v} * ellipse.majorAxisEndPoint.y
+        + gp_Vec{pl.w} * ellipse.majorAxisEndPoint.z
     ;
     const double rmajor = majorw.Magnitude();
     if (rmajor <= Precision::Confusion()) {
-        m_messenger->emitError("ELLIPSE major axis is null");
+        m_messenger->emitError("ELLIPSE major axis is null or quasi null");
         return {};
     }
 
     const double rminor = ellipse.ratioMinorMajorAxis * rmajor;
     if (rminor <= Precision::Confusion()) {
-        m_messenger->emitError("ELLIPSE minor axis is null");
+        m_messenger->emitError("ELLIPSE minor axis is null or quasi null");
         return {};
     }
 
@@ -928,13 +975,101 @@ TopoDS_Shape DxfReader::Internal::createShape(const Dxf_ELLIPSE& ellipse)
     TopoDS_Edge edge;
     const double u1 = ellipse.startParam;
     const double u2 = ellipse.endParam;
-
     if (std::abs(u1 - u2) <= Precision::Angular())
         edge = BRepBuilderAPI_MakeEdge(elips);
     else
         edge = BRepBuilderAPI_MakeEdge(elips, u1, u2);
 
     return makeExtrusionShape(BRepBuilderAPI_MakeEdge(elips), ellipse.thickness, pl.w);
+}
+
+TopoDS_Shape DxfReader::Internal::createShape(const Dxf_INSERT& insert)
+{
+    if (!insert.isVisible)
+        return {};
+
+    const Dxf_BLOCK* blockPtr = this->findBlock(insert.blockName);
+    if (!blockPtr)
+        return {}; // TODO Emit error message
+
+    const Dxf_BLOCK& block = *blockPtr;
+
+    // Shape for block content(block frame, non transformed)
+    TopoDS_Shape content = this>findOrCreateBlockShape(block);
+    if (content.IsNull())
+        return {};
+
+    // OCS frame of the INSERT
+    const Frame frame = makeOcsFrame(toOccDir(insert.extrusionDirection));
+
+    // Parameters for grid-like insertion
+    const int rows = std::max(1, insert.rowCount);
+    const int cols = std::max(1, insert.columnCount);
+
+    // Check if uniform scale
+    const bool uniform = isUniformScale(insert.scaleFactor);
+
+    // Create shape for the result
+    TopoDS_Compound result = BRepUtils::makeEmptyCompound();
+
+    // Common pre-computations
+    const gp_Pnt insertPnt_wcs = ocsPointToWcs(insert.insertPoint, frame);
+    const gp_Vec blockPnt_wcs = ocsVecToWcs(block.basePoint, frame);
+    const double theta = MathUtils::degreeToRadian(insert.rotationAngle);
+
+    for (int j = 0; j < rows; ++j) {
+        for (int i = 0; i < cols; ++i) {
+            // Grid offset along frame u/v
+            const gp_Vec gridOffset = u * (insert.columnSpacing * i) + v * (insert.rowSpacing * j);
+            const gp_Pnt Pij = insertPnt_wcs.Translated(gridOffset);
+
+            TopoDS_Shape instance;
+
+            if (uniform) {
+                // Block shape can be shared(just different location)
+                const double scale = insert.scaleFactor.x;
+                const gp_Trsf tr = BuildInsertIsotropicTrsf(Pij, frame.w, theta, scale, -blockPnt_wcs);
+                instance = content.Located(TopLoc_Location(tr));
+            } else {
+                // Non-uniform scale -> GTransform
+                // Linear L = R(w,theta) * S_diag_ocs
+                // Translation t = -L*B + (I-L)*Pij
+
+                // U = [u v w]
+                const gp_Mat U(
+                    frame.u.X(), frame.v.X(), frame.w.X(),
+                    frame.u.Y(), frame.v.Y(), frame.w.Y(),
+                    frame.u.Z(), frame.v.Z(), frame.w.Z()
+                );
+                const gp_Mat Sdiag(
+                    insert.scaleFactor.x, 0, 0,
+                    0, insert.scaleFactor.y, 0,
+                    0, 0, insert.scaleFactor.z
+                );
+                const gp_Mat Ms = U * Sdiag * U.Transposed();
+
+                gp_Trsf R;
+                R.SetRotation(gp_Ax1{gp::Origin(), frame.w}, theta);
+                const gp_Mat Mr = R.VectorialPart();
+                const gp_Mat L = Mr * Ms;
+
+                const gp_XYZ LB = L * blockPnt_wcs.XYZ();
+                const gp_XYZ LP = L * Pij.XYZ();
+                const gp_XYZ tXYZ = Pij.XYZ() - LB - LP + Pij.XYZ(); // (I - L)*Pij - L*B
+
+                gp_GTrsf G;
+                G.SetVectorialPart(L);
+                G.SetTranslationPart(tXYZ);
+
+                instance = BRepBuilderAPI_GTransform(content, G, /*copy=*/true).Shape();
+            }
+
+            BRepUtils::addShape(&result, instance);
+        }
+    }
+
+    return result;
+
 }
 
 void DxfReader::Internal::ReportError(const std::string& msg)

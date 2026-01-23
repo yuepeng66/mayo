@@ -25,5 +25,6 @@ struct Dxf_BLOCK {
     // Code: 4
     DxfStringRef description;
 
+    // Contents
     std::vector<Dxf_EntityVariant> entities;
 };
