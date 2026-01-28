@@ -10,6 +10,7 @@
 #include "../base/cpp_utils.h"
 #include "../base/document.h"
 #include "../base/filepath.h"
+#include "../base/geom_utils.h"
 #include "../base/math_utils.h"
 #include "../base/mesh_utils.h"
 #include "../base/messenger.h"
@@ -36,8 +37,10 @@
 #include <Font_FontMgr.hxx>
 #include <GeomAPI_Interpolate.hxx>
 #include <Geom_BSplineCurve.hxx>
+#include <Geom_TrimmedCurve.hxx>
 #include <Graphic3d_HorizontalTextAlignment.hxx>
 #include <Graphic3d_VerticalTextAlignment.hxx>
+#include <GC_MakeArcOfCircle.hxx>
 #include <Poly_Triangulation.hxx>
 #include <Precision.hxx>
 #include <Resource_Unicode.hxx>
@@ -130,14 +133,14 @@ Frame makeOcsFrame(const gp_Dir& w)
 {
     // Fallback vector(numerically robust: (≈cos 45°))
     gp_Dir a = (std::abs(w.Z()) < 0.7071067811865476) ? gp::DZ() : gp::DX();
-    gp_Vec uvec = a ^ gp_Vec(w); // a × w
+    gp_Vec uvec = gp_Vec{a} ^ gp_Vec{w}; // a × w
     if (uvec.SquareMagnitude() <= Precision::SquareConfusion()) {
         a = gp::DY();
-        uvec = a ^ gp_Vec(w);
+        uvec = gp_Vec{a} ^ gp_Vec{w};
     }
 
     const gp_Dir u{uvec};
-    const gp_Dir v{gp_Vec{w} ^ gp_Vec{u}}; // w × u
+    const gp_Dir v{gp_Vec{w} ^ gp_Vec{u}}; // right-handed: v = w × u
     return {u, v, w};
 }
 
@@ -148,12 +151,14 @@ Placement makePlacementFromOcs(
 {
     Placement pl;
     pl.frame = makeOcsFrame(toOccDir(extrusionDir));
+    // Mapping OCS -> WCS
     const gp_Pnt cw = originWcs.Translated(
         gp_Vec{pl.frame.u} * centerOcs.x
         + gp_Vec{pl.frame.v} * centerOcs.y
         + gp_Vec{pl.frame.w} * centerOcs.z
     );
-    pl.ax2 = gp_Ax2{cw, pl.frame.w, pl.frame.u}; // Z=w, X=u → déterministic orientation
+    // Z=w, X=u → déterministic orientation
+    pl.ax2 = gp_Ax2{cw, pl.frame.w, pl.frame.u};
     return pl;
 }
 
@@ -185,13 +190,49 @@ TopoDS_Shape makeExtrusionShape(const TopoDS_Shape& shape, double thickness, con
     }
 }
 
-
 // Tests if `scale' is uniform(isotropic)
 bool isUniformScale(const DxfScale& scale)
 {
     return MathUtils::fuzzyEqual(scale.x, scale.y) && MathUtils::fuzzyEqual(scale.y, scale.z);
 }
 
+// Is `scale` a unit-like triple{±1, ±1, ±1}?
+bool isUnitScale(const DxfScale& scale)
+{
+    return MathUtils::fuzzyEqual(std::abs(scale.x), 1.)
+           && MathUtils::fuzzyEqual(std::abs(scale.y), 1)
+           && MathUtils::fuzzyEqual(std::abs(scale.z), 1)
+        ;
+}
+
+gp_Trsf unitScaleTrsf(const gp_Pnt& pnt, const Frame& frame, const DxfScale& scale)
+{
+    gp_Trsf trsf;
+    assert(isUnitScale(scale));
+
+    const double sx = scale.x;
+    const double sy = scale.y;
+    const double sz = scale.z;
+    const int negativeCount = (sx < .0 ? 1 : 0) + (sy < 0. ? 1 : 0) + (sz < 0. ? 1 : 0);
+    if (negativeCount == 0) {
+    }
+    else if (negativeCount == 1) {
+        // Mirror normal to the corresponding axis
+        const gp_Dir n = (sx < 0) ? frame.u : (sy < 0) ? frame.v : frame.w;
+        trsf.SetMirror(gp_Ax2(pnt, n));   // plane passing through `pnt` which normal `n`
+    }
+    else if (negativeCount == 2) {
+        // Rotate by 180° around axis corresponding to positive sign
+        const gp_Dir axis = (sx > 0) ? frame.u : (sy > 0) ? frame.v : frame.w;
+        trsf.SetRotation(gp_Ax1(pnt, axis), MathConst::pi);
+    }
+    else {
+        // Central symmetry
+        trsf.SetMirror(pnt);
+    }
+
+    return trsf;
+}
 
 // OCS point -> WCS(with ⟨u,v,w⟩ frame)
 gp_Pnt ocsPointToWcs(const DxfCoords& pnt, const Frame& frame)
@@ -219,13 +260,15 @@ public:
 
     void ReportError(const std::string& msg) override;
 
+    TopoDS_Shape createEntityShape(const Dxf_EntityVariant& entityVar);
+    TopoDS_Shape createBlockShape(const Dxf_BLOCK& block);
     TopoDS_Shape createShape(const Dxf_3DFACE& face);
     TopoDS_Shape createShape(const Dxf_ARC& arc);
     TopoDS_Shape createShape(const Dxf_CIRCLE& circle);
     TopoDS_Shape createShape(const Dxf_ELLIPSE& ellipse);
     TopoDS_Shape createShape(const Dxf_INSERT& insert);
-    void createShape(const Dxf_LINE& line);
-    void createShape(const Dxf_LWPOLYLINE& polyline);
+    TopoDS_Shape createShape(const Dxf_LINE& line);
+    TopoDS_Shape createShape(const Dxf_LWPOLYLINE& polyline);
     void createShape(const Dxf_MTEXT& mtext);
     void createShape(const Dxf_POINT& point);
     void createShape(const Dxf_POLYLINE& polyline);
@@ -241,29 +284,21 @@ public:
 
     static TopoDS_Face makeFace(const Dxf_QuadBase& quad);
 
-    static TopoDS_Shape createBlockShape(
-            const Dxf_BLOCK& block,
-            const std::function<TopoDS_Shape(const Dxf_EntityVariant&)>& makeShape
-        )
-    {
-        TopoDS_Compound content = BRepUtils::makeEmptyCompound();
-        for (const Dxf_EntityVariant& entityVar : block.entities)
-            BRepUtils::addShape(&content, makeShape(entityVar));
-
-        return content;
-    }
-
-    TopoDS_Shape findOrCreateBlockShape(const Dxf_BLOCK& block)
-    {
-        return {};
-    }
-
 protected:
     void getLine() override;
     bool setSourceEncoding(const std::string& codepage) override;
     std::string toUtf8(const std::string& strSource) override;
 
 private:
+
+    enum class BlockState {
+        Unvisited, Visiting, Resolved
+    };
+    struct OccBlock {
+        BlockState state = BlockState::Unvisited;
+        TopoDS_Shape shape;
+    };
+
     DocumentPtr m_targetDoc;
     Messenger* m_messenger = nullptr;
     DxfReader::Parameters m_params;
@@ -271,7 +306,7 @@ private:
     std::uintmax_t m_fileSize = 0;
     std::uintmax_t m_fileReadSize = 0;
     Resource_FormatType m_srcEncoding = Resource_ANSI;
-    std::unordered_map<const Dxf_BLOCK*, TopoDS_Shape> m_mapBlockShape;
+    std::unordered_map<DxfStringRef, OccBlock> m_mapOccBlock;
 };
 
 class DxfReader::Properties : public PropertyGroup {
@@ -354,23 +389,8 @@ TDF_LabelSequence DxfReader::transfer(DocumentPtr doc, TaskProgress* progress)
         return TDF_Label{};
     };
 
-    for (const Dxf_EntityVariant& entity : m_internal->allEntities()) {
-        std::visit(Cpp::Overloaded{
-            [](std::monostate) {},
-            [=](std::reference_wrapper<const Dxf_3DFACE> obj) { m_internal->createShape(obj); },
-            [=](std::reference_wrapper<const Dxf_ARC> obj) { m_internal->createShape(obj); },
-            [=](std::reference_wrapper<const Dxf_CIRCLE> obj) { m_internal->createShape(obj); },
-            [=](std::reference_wrapper<const Dxf_ELLIPSE> obj) { m_internal->createShape(obj); },
-            [=](std::reference_wrapper<const Dxf_INSERT> obj) { m_internal->createShape(obj); },
-            [=](std::reference_wrapper<const Dxf_LINE> obj) { m_internal->createShape(obj); },
-            [=](std::reference_wrapper<const Dxf_LWPOLYLINE> obj) { m_internal->createShape(obj); },
-            [=](std::reference_wrapper<const Dxf_MTEXT> obj) { m_internal->createShape(obj); },
-            [=](std::reference_wrapper<const Dxf_POINT> obj) { m_internal->createShape(obj); },
-            [=](std::reference_wrapper<const Dxf_POLYLINE> obj) { m_internal->createShape(obj); },
-            [=](std::reference_wrapper<const Dxf_SOLID> obj) { m_internal->createShape(obj); },
-            [=](std::reference_wrapper<const Dxf_SPLINE> obj) { m_internal->createShape(obj); },
-            [=](std::reference_wrapper<const Dxf_TEXT> obj) { m_internal->createShape(obj); }
-        }, entity);
+    for (const Dxf_EntityVariant& entityVar : m_internal->allEntities()) {
+        const TopoDS_Shape entityShape = m_internal->createEntityShape(entityVar);
     }
 
 
@@ -559,17 +579,6 @@ DxfReader::Internal::Internal(const FilePath& filepath, TaskProgress* progress)
 {
     if (!this->failed())
         m_fileSize = filepathFileSize(filepath);
-}
-
-void DxfReader::Internal::OnReadLine(const DxfCoords& s, const DxfCoords& e, bool /*hidden*/)
-{
-    const gp_Pnt p0 = this->toPnt(s);
-    const gp_Pnt p1 = this->toPnt(e);
-    if (p0.IsEqual(p1, Precision::Confusion()))
-        return;
-
-    const TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(p0, p1);
-    this->addShape(edge);
 }
 
 void DxfReader::Internal::OnReadPolyline(const Dxf_POLYLINE& polyline)
@@ -801,67 +810,6 @@ void DxfReader::Internal::OnReadSpline(const Dxf_SPLINE& spline)
     }
 }
 
-// Excerpted from FreeCad/src/Mod/Import/App/ImpExpDxf
-void DxfReader::Internal::OnReadInsert(const Dxf_INSERT& ins)
-{
-    const std::string prefix = "BLOCKS " + ins.blockName + " ";
-    for (const auto& [k, vecEntity] : m_layers) {
-        if (!startsWith(k, prefix))
-            continue; // Skip
-
-        TopoDS_Shape comp = BRepUtils::makeEmptyCompound();
-        for (const DxfReader::Entity& entity : vecEntity) {
-            if (!entity.shape.IsNull())
-                BRepUtils::addShape(&comp, entity.shape);
-        }
-
-        if (comp.IsNull())
-            continue; // Skip
-
-        if (!MathUtils::fuzzyEqual(ins.scaleFactor.x, ins.scaleFactor.y)
-            || !MathUtils::fuzzyEqual(ins.scaleFactor.x, ins.scaleFactor.y)
-           )
-        {
-            m_messenger->emitWarning(
-                fmt::format("OnReadInsert('{}') - non-uniform scales aren't supported({}, {}, {})",
-                            ins.blockName, ins.scaleFactor.x, ins.scaleFactor.y, ins.scaleFactor.z
-                )
-            );
-        }
-
-        auto fnNonNull = [](double v) { return !MathUtils::fuzzyIsNull(v) ? v : 1.; };
-        const double avgScale = std::abs(fnNonNull((ins.scaleFactor.x + ins.scaleFactor.y + ins.scaleFactor.z) / 3.));
-        if (!MathUtils::fuzzyEqual(avgScale, 1.)) {
-            gp_Trsf trsf;
-            trsf.SetScaleFactor(avgScale);
-            BRepBuilderAPI_Transform brepTrsf(comp, trsf);
-            if (brepTrsf.IsDone()) {
-                comp = brepTrsf.Shape();
-            }
-            else {
-                m_messenger->emitWarning(
-                    fmt::format("OnReadInsert('{}') - scaling failed({}, {}, {})",
-                                ins.blockName, ins.scaleFactor.x, ins.scaleFactor.y, ins.scaleFactor.z
-                    )
-                );
-            }
-        }
-
-        gp_Trsf trsfRotZ;
-        if (!MathUtils::fuzzyIsNull(ins.rotationAngle))
-            trsfRotZ.SetRotation(gp::OZ(), MathUtils::degreeToRadian(ins.rotationAngle));
-
-        gp_Trsf trsfMove;
-        const Dxf_BLOCK* block = this->findBlock(ins.blockName);
-        const gp_XYZ insertPnt = this->toPnt(ins.insertPoint).XYZ();
-        const gp_XYZ blockBasePnt = this->toPnt(block ? block->basePoint : DxfCoords{}).XYZ();
-        trsfMove.SetTranslation(insertPnt + blockBasePnt);
-
-        comp.Location(trsfRotZ * trsfMove);
-        this->addShape(comp);
-    }
-}
-
 void DxfReader::Internal::OnReadDimension(const DxfCoords& s, const DxfCoords& e, const DxfCoords& point, double rotation)
 {
     if (m_params.importAnnotations) {
@@ -894,6 +842,52 @@ void DxfReader::Internal::OnReadSolid(const Dxf_SOLID& solid)
     }
 }
 
+TopoDS_Shape DxfReader::Internal::createBlockShape(const Dxf_BLOCK& block)
+{
+    static const OccBlock defaultOccBlock{ BlockState::Unvisited, TopoDS_Shape{} };
+    auto [it, inserted] = m_mapOccBlock.try_emplace(block.name, defaultOccBlock);
+    OccBlock& occBlock = it->second;
+    switch (occBlock.state) {
+    case BlockState::Resolved:
+        return occBlock.shape;
+    case BlockState::Visiting:
+        throw std::runtime_error("Cyclic block reference detected");
+        break;
+    case BlockState::Unvisited:
+        occBlock.state = BlockState::Visiting;
+        break;
+    }
+
+    TopoDS_Shape blockShape = BRepUtils::makeEmptyCompound();
+    for (const Dxf_EntityVariant& entityVar : block.entities)
+        BRepUtils::addShape(&blockShape, this->createEntityShape(entityVar));
+
+    occBlock.state = BlockState::Resolved;
+    occBlock.shape = blockShape;
+    return blockShape;
+}
+
+TopoDS_Shape DxfReader::Internal::createEntityShape(const Dxf_EntityVariant& entityVar)
+{
+    const TopoDS_Shape entityShape = std::visit(Cpp::Overloaded{
+        [](std::monostate) { return TopoDS_Shape{}; },
+        [=](std::reference_wrapper<const Dxf_3DFACE> obj) { this->createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_ARC> obj) { this->createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_CIRCLE> obj) { this->createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_ELLIPSE> obj) { this->createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_INSERT> obj) { this->createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_LINE> obj) { this->createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_LWPOLYLINE> obj) { this->createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_MTEXT> obj) { this->createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_POINT> obj) { this->createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_POLYLINE> obj) { this->createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_SOLID> obj) { this->createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_SPLINE> obj) { this->createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_TEXT> obj) { this->createShape(obj); }
+    }, entityVar);
+    return entityShape;
+}
+
 TopoDS_Shape DxfReader::Internal::createShape(const Dxf_3DFACE& face)
 {
     try {
@@ -924,21 +918,21 @@ TopoDS_Shape DxfReader::Internal::createShape(const Dxf_ARC& arc)
     const double a2 = MathUtils::degreeToRadian(a2d);
 
     const gp_Pnt& c = pl.ax2.Location();
-    const gp_Pnt p1 = pointOnCircle(c, arc.radius, a1, pl.u, pl.v);
-    const gp_Pnt p2 = pointOnCircle(c, arc.radius, a2, pl.u, pl.v);
-    return makeExtrusionShape(BRepBuilderAPI_MakeEdge(circ, p1, p2), arc.thickness, pl.w);
+    const gp_Pnt p1 = pointOnCircle(c, arc.radius, a1, pl.frame.u, pl.frame.v);
+    const gp_Pnt p2 = pointOnCircle(c, arc.radius, a2, pl.frame.u, pl.frame.v);
+    return makeExtrusionShape(BRepBuilderAPI_MakeEdge(circ, p1, p2), arc.thickness, pl.frame.w);
 }
 
 TopoDS_Shape DxfReader::Internal::createShape(const Dxf_CIRCLE& circle)
 {
-    if (arc.radius <= Precision::Confusion()) {
+    if (circle.radius <= Precision::Confusion()) {
         m_messenger->emitError("CIRCLE radius is null or quasi null");
         return {};
     }
 
     const Placement pl = makePlacementFromOcs(circle.centerPoint, circle.extrusionDirection);
     const gp_Circ circ{pl.ax2, circle.radius};
-    return makeExtrusionShape(BRepBuilderAPI_MakeEdge(circ), circle.thickness, pl.w);
+    return makeExtrusionShape(BRepBuilderAPI_MakeEdge(circ), circle.thickness, pl.frame.w);
 }
 
 TopoDS_Shape DxfReader::Internal::createShape(const Dxf_ELLIPSE& ellipse)
@@ -951,9 +945,9 @@ TopoDS_Shape DxfReader::Internal::createShape(const Dxf_ELLIPSE& ellipse)
     Placement pl = makePlacementFromOcs(ellipse.centerPoint, ellipse.extrusionDirection);
 
     const gp_Vec majorw =
-        gp_Vec{pl.u} * ellipse.majorAxisEndPoint.x
-        + gp_Vec{pl.v} * ellipse.majorAxisEndPoint.y
-        + gp_Vec{pl.w} * ellipse.majorAxisEndPoint.z
+        gp_Vec{pl.frame.u} * ellipse.majorAxisEndPoint.x
+        + gp_Vec{pl.frame.v} * ellipse.majorAxisEndPoint.y
+        + gp_Vec{pl.frame.w} * ellipse.majorAxisEndPoint.z
     ;
     const double rmajor = majorw.Magnitude();
     if (rmajor <= Precision::Confusion()) {
@@ -980,7 +974,7 @@ TopoDS_Shape DxfReader::Internal::createShape(const Dxf_ELLIPSE& ellipse)
     else
         edge = BRepBuilderAPI_MakeEdge(elips, u1, u2);
 
-    return makeExtrusionShape(BRepBuilderAPI_MakeEdge(elips), ellipse.thickness, pl.w);
+    return makeExtrusionShape(BRepBuilderAPI_MakeEdge(elips), ellipse.thickness, pl.frame.w);
 }
 
 TopoDS_Shape DxfReader::Internal::createShape(const Dxf_INSERT& insert)
@@ -995,7 +989,7 @@ TopoDS_Shape DxfReader::Internal::createShape(const Dxf_INSERT& insert)
     const Dxf_BLOCK& block = *blockPtr;
 
     // Shape for block content(block frame, non transformed)
-    TopoDS_Shape content = this>findOrCreateBlockShape(block);
+    TopoDS_Shape content = this->createBlockShape(block);
     if (content.IsNull())
         return {};
 
@@ -1007,7 +1001,7 @@ TopoDS_Shape DxfReader::Internal::createShape(const Dxf_INSERT& insert)
     const int cols = std::max(1, insert.columnCount);
 
     // Check if uniform scale
-    const bool uniform = isUniformScale(insert.scaleFactor);
+    const bool unitScale = isUnitScale(insert.scaleFactor);
 
     // Create shape for the result
     TopoDS_Compound result = BRepUtils::makeEmptyCompound();
@@ -1016,22 +1010,28 @@ TopoDS_Shape DxfReader::Internal::createShape(const Dxf_INSERT& insert)
     const gp_Pnt insertPnt_wcs = ocsPointToWcs(insert.insertPoint, frame);
     const gp_Vec blockPnt_wcs = ocsVecToWcs(block.basePoint, frame);
     const double theta = MathUtils::degreeToRadian(insert.rotationAngle);
+    const double rowSpacing = insert.rowSpacing;
+    const double colSpacing = insert.columnSpacing;
+    const gp_Vec uframe{frame.u};
+    const gp_Vec vframe{frame.v};
 
     for (int j = 0; j < rows; ++j) {
         for (int i = 0; i < cols; ++i) {
             // Grid offset along frame u/v
-            const gp_Vec gridOffset = u * (insert.columnSpacing * i) + v * (insert.rowSpacing * j);
+            const gp_Vec gridOffset = uframe * (rowSpacing * i) + vframe * (colSpacing * j);
             const gp_Pnt Pij = insertPnt_wcs.Translated(gridOffset);
 
             TopoDS_Shape instance;
 
-            if (uniform) {
-                // Block shape can be shared(just different location)
-                const double scale = insert.scaleFactor.x;
-                const gp_Trsf tr = BuildInsertIsotropicTrsf(Pij, frame.w, theta, scale, -blockPnt_wcs);
-                instance = content.Located(TopLoc_Location(tr));
+            if (unitScale) {
+                const gp_Trsf scaleTrsf = unitScaleTrsf(Pij, frame, insert.scaleFactor);
+                const gp_Trsf rotationTrsf = GeomUtils::makeRotation(gp_Ax1{Pij, frame.w}, theta);
+                gp_Trsf trsf = GeomUtils::makeTranslation(-blockPnt_wcs);
+                trsf = scaleTrsf * trsf;
+                trsf = rotationTrsf * trsf;
+                instance = content.Located(TopLoc_Location(trsf));
             } else {
-                // Non-uniform scale -> GTransform
+                // Non-unit scale -> GTransform
                 // Linear L = R(w,theta) * S_diag_ocs
                 // Translation t = -L*B + (I-L)*Pij
 
@@ -1041,15 +1041,15 @@ TopoDS_Shape DxfReader::Internal::createShape(const Dxf_INSERT& insert)
                     frame.u.Y(), frame.v.Y(), frame.w.Y(),
                     frame.u.Z(), frame.v.Z(), frame.w.Z()
                 );
+                const DxfScale& sf = insert.scaleFactor;
                 const gp_Mat Sdiag(
-                    insert.scaleFactor.x, 0, 0,
-                    0, insert.scaleFactor.y, 0,
-                    0, 0, insert.scaleFactor.z
+                    sf.x, 0,    0,
+                    0,    sf.y, 0,
+                    0,    0,    sf.z
                 );
                 const gp_Mat Ms = U * Sdiag * U.Transposed();
 
-                gp_Trsf R;
-                R.SetRotation(gp_Ax1{gp::Origin(), frame.w}, theta);
+                const gp_Trsf R = GeomUtils::makeRotation(gp_Ax1{gp::Origin(), frame.w}, theta);
                 const gp_Mat Mr = R.VectorialPart();
                 const gp_Mat L = Mr * Ms;
 
@@ -1061,7 +1061,7 @@ TopoDS_Shape DxfReader::Internal::createShape(const Dxf_INSERT& insert)
                 G.SetVectorialPart(L);
                 G.SetTranslationPart(tXYZ);
 
-                instance = BRepBuilderAPI_GTransform(content, G, /*copy=*/true).Shape();
+                instance = BRepBuilderAPI_GTransform(content, G, true/*copy*/).Shape();
             }
 
             BRepUtils::addShape(&result, instance);
@@ -1069,7 +1069,103 @@ TopoDS_Shape DxfReader::Internal::createShape(const Dxf_INSERT& insert)
     }
 
     return result;
+}
 
+TopoDS_Shape DxfReader::Internal::createShape(const Dxf_LINE& line)
+{
+    const Frame frame = makeOcsFrame(toOccDir(line.extrusionDirection));
+    const gp_Pnt p1 = ocsPointToWcs(line.startPoint, frame);
+    const gp_Pnt p2 = ocsPointToWcs(line.endPoint, frame);
+    if (p1.SquareDistance(p2) <= Precision::SquareConfusion())
+        return {};
+
+    return makeExtrusionShape(BRepBuilderAPI_MakeEdge(p1, p2), line.thickness, frame.w);
+}
+
+TopoDS_Shape DxfReader::Internal::createShape(const Dxf_LWPOLYLINE& polyline)
+{
+    // Create OCC curve corresponding to arc via bulge
+    auto makeArcFromBulge = [](
+            const gp_Pnt& p0, const gp_Pnt& p1, double bulge, const gp_Dir& planeNormal
+        ) -> OccHandle<Geom_TrimmedCurve>
+    {
+        gp_Vec chord(p0, p1);
+        const double c = chord.Magnitude();
+        if (c <= gp::Resolution() || MathUtils::fuzzyIsNull(bulge))
+            return {};
+
+        gp_Vec p = gp_Vec{planeNormal} ^ chord.Normalized(); // normal × chord
+        if (p.SquareMagnitude() <= Precision::SquareConfusion())
+            return {};
+
+        p.Normalize();
+
+        // Sagitta s = (bulge * c) / 2
+        const double s = (bulge * c) * 0.5;
+        const gp_Pnt m = p0.Translated(chord * 0.5);
+        return GC_MakeArcOfCircle(p0, m.Translated(p * s), p1);
+    };
+
+    const size_t n = polyline.vertices.size();
+    if (n < 2)
+        return {};
+
+    const bool isClosed = (polyline.flag & 1u) != 0u;
+    const Placement pl = makePlacementFromOcs({0., 0., polyline.elevation}, polyline.extrusionDirection);
+    const gp_Dir& normal = pl.ax2.Direction();
+
+    auto makePolar = [&](const Dxf_LWPOLYLINE::Vertex& vertex) -> gp_Pnt {
+        const gp_Vec vec = gp_Vec{pl.frame.u} * vertex.x + gp_Vec{pl.frame.v} * vertex.y;
+        return pl.ax2.Location().Translated(vec);
+    };
+
+    BRepBuilderAPI_MakeWire wireBuilder;
+
+    for (size_t i = 0; i + 1 < n; ++i) {
+        const auto& v0 = polyline.vertices.at(i);
+        const auto& v1 = polyline.vertices.at(i+1);
+        const gp_Pnt p0 = makePolar(v0);
+        const gp_Pnt p1 = makePolar(v1);
+
+        if (MathUtils::fuzzyIsNull(v0.bulge)) {
+            wireBuilder.Add(BRepBuilderAPI_MakeEdge(p0, p1));
+        } else {
+            OccHandle<Geom_TrimmedCurve> arc = makeArcFromBulge(p0, p1, v0.bulge, normal);
+            if (!arc.IsNull())
+                wireBuilder.Add(BRepBuilderAPI_MakeEdge(arc));
+            else
+                wireBuilder.Add(BRepBuilderAPI_MakeEdge(p0, p1));
+        }
+    }
+
+    if (isClosed) {
+        const auto& vL = polyline.vertices.at(n - 1);
+        const auto& vF = polyline.vertices.at(0);
+        const gp_Pnt p0 = makePolar(vL);
+        const gp_Pnt p1 = makePolar(vF);
+
+        if (std::abs(vL.bulge) < 1e-12) {
+            wireBuilder.Add(BRepBuilderAPI_MakeEdge(p0, p1));
+        } else {
+            OccHandle<Geom_TrimmedCurve> arc = makeArcFromBulge(p0, p1, vL.bulge, normal);
+            if (arc)
+                wireBuilder.Add(BRepBuilderAPI_MakeEdge(arc));
+            else
+                wireBuilder.Add(BRepBuilderAPI_MakeEdge(p0, p1));
+        }
+    }
+
+    if (!wireBuilder.IsDone())
+        return {}; // TODO Emit error message?
+
+    if (isClosed) {
+        const gp_Pln plane(pl.ax2.Location(), normal);
+        BRepBuilderAPI_MakeFace faceBuilder(plane, wireBuilder.Wire(), true/*inside*/);
+        if (faceBuilder.IsDone())
+            return makeExtrusionShape(faceBuilder.Face(), polyline.thickness, pl.frame.w);
+    }
+
+    return makeExtrusionShape(wireBuilder.Wire(), polyline.thickness, pl.frame.w);
 }
 
 void DxfReader::Internal::ReportError(const std::string& msg)
