@@ -78,37 +78,42 @@ struct Dxf_TEXT : public Dxf_BaseGeom2dEntity {
 };
 
 struct Dxf_MTEXT : public Dxf_BaseGeom2dEntity {
+    // Code: 1, 3
+    DxfStringRef str;
+    // Code: 7  text style name(default=STANDARD)
+    DxfStringRef styleName;
+    // Code: 10, 20, 30
+    DxfCoords insertionPoint = {};
+    // Code: 11, 21, 31
+    DxfCoords xAxisDirection = {1., 0., 0.}; // WCS
+    // Code: 40
+    double height = 0.;
+    // Code: 41
+    double referenceRectangleWidth = 0;
+    // Code: 44
+    // Percentage of default(3-on-5) line spacing to be applied. Valid values range from 0.25 to 4.0
+    double lineSpacingFactor = 1.;
+    // Code 50
+    double rotationAngle = 0.; // radians(AutoCad documentation)
+    // Code 71
     enum class AttachmentPoint {
         TopLeft = 1, TopCenter,    TopRight,
         MiddleLeft,  MiddleCenter, MiddleRight,
         BottomLeft,  BottomCenter, BottomRight
     };
-
-    // Code: 10, 20, 30
-    DxfCoords insertionPoint = {};
-    // Code: 40
-    double height = 0.;
-    // Code: 41
-    double referenceRectangleWidth = 0;
-    // Code 71
     AttachmentPoint attachmentPoint = AttachmentPoint::TopLeft;
-
-    // TODO Code 72(drawing direction)
-
-    // Code: 1, 3
-    DxfStringRef str;
-
-    // TODO Code 7(text sytle name)
-
-    // Code: 11, 21, 31
-    DxfCoords xAxisDirection = {1., 0., 0.}; // WCS
+    // Code 72(drawing direction)
+    //     1: Left to right
+    //     3: Top to bottom
+    //     5: By style(the flow direction is inherited from the associated text style)
+    unsigned drawingDirection = 1;
+    // Code 73
+    //     1: At least(taller characters will override)
+    //     2: Exact(taller characters will not override)
+    unsigned lineSpacingStyle = 0;
 
     // NOTE AutoCad documentation states that codes 42, 43 are "read-only, ignored if supplied"
 
-    double rotationAngle = 0.; // radians(AutoCad documentation)
-
-    // TODO Code 73(line spacing style)
-    // TODO Code 44(line spacing factor)
     // TODO Code 90(background fill setting)
     // TODO Code 420-429(background color, if RGB)
     // TODO Code 430-439(background color, if name)

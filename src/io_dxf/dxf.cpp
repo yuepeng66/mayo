@@ -1,9 +1,8 @@
-// dxf.cpp
-// Copyright (c) 2009, Dan Heeks
-// This program is released under the BSD license. See the file COPYING for details.
-// modified 2018 wandererfan
-
-// MAYO: file taken from FreeCad/src/Mod/Import/App/dxf.cpp -- commit #55292e9
+/****************************************************************************
+** Copyright (c) 2026, Fougue Ltd. <https://www.fougue.pro>
+** All rights reserved.
+** See license at https://github.com/fougue/mayo/blob/master/LICENSE.txt
+****************************************************************************/
 
 #if defined(_MSC_VER) && !defined(_USE_MATH_DEFINES)
 //required by windows for M_PI definition
@@ -24,6 +23,7 @@
 #include "dxf.h"
 
 #include <iostream>
+#include <sstream>
 #include <gsl/util>
 
 namespace {
@@ -145,14 +145,8 @@ double stringToDouble(const std::string& line, StringToErrorMode errorMode)
 
 using namespace DxfPrivate;
 
-CDxfRead::CDxfRead(const char* filepath)
-    : m_ifs(filepath)
+CDxfRead::CDxfRead()
 {
-    if (!m_ifs)
-        m_fail = true;
-    else
-        m_ifs.imbue(std::locale::classic());
-
     m_mapEntityHandler.insert({ "ARC", [=]{ return ReadArc(); } });
     m_mapEntityHandler.insert({ "BLOCK", [=]{ return ReadBlock(); } });
     m_mapEntityHandler.insert({ "CIRCLE", [=]{ return ReadCircle(); } });
@@ -259,7 +253,7 @@ bool CDxfRead::readEntity(
         std::string_view entityTypeName
     )
 {
-    while (!m_ifs.eof()) {
+    while (!inputStream().eof()) {
         getLine();
         const int n = stringToInt(m_str, StringToErrorMode::ReturnErrorValue);
         if (n == 0) {
@@ -476,7 +470,7 @@ bool CDxfRead::ReadMText()
             pos = strText.find("\\P", pos + 1);
         }
 
-        text.str = this->cacheString(this->toUtf8(strText));
+        text.str = m_strCache.add(this->toUtf8(strText));
         this->addEntity(std::move(text), m_mtexts);
     };
     auto fnCodeHandler = [&](int n) {
@@ -546,14 +540,9 @@ bool CDxfRead::ReadMText()
         }
 
         switch (n) {
-        case 10: case 20: case 30:
-            this->handleCoordCode(n, &text.insertionPoint);
-            break;
-        case 40:
-            text.height = mm(stringToDouble(m_str));
-            break;
-        case 50:
-            text.rotationAngle = stringToDouble(m_str);
+        case 1:
+            // Final text
+            strText.append(m_str);
             break;
         case 3:
             // Additional text that goes before the type 1 text
@@ -562,9 +551,26 @@ bool CDxfRead::ReadMText()
             // occurs, but handling the text this way will treat this condition properly.
             strText.append(m_str);
             break;
-        case 1:
-            // final text
-            strText.append(m_str);
+        case 7:
+            text.styleName = m_strCache.add(m_str);
+            break;
+        case 10: case 20: case 30:
+            this->handleCoordCode(n, &text.insertionPoint);
+            break;
+        case 11: case 21: case 31:
+            this->handleCoordCode<11, 21, 31>(n, &text.xAxisDirection);
+            break;
+        case 40:
+            text.height = mm(stringToDouble(m_str));
+            break;
+        case 41:
+            text.referenceRectangleWidth = stringToDouble(m_str);
+            break;
+        case 44:
+            text.lineSpacingFactor = stringToDouble(m_str);
+            break;
+        case 50:
+            text.rotationAngle = stringToDouble(m_str);
             break;
         case 71: {
             const int ap = stringToInt(m_str);
@@ -572,11 +578,11 @@ bool CDxfRead::ReadMText()
                 text.attachmentPoint = static_cast<Dxf_MTEXT::AttachmentPoint>(ap);
         }
             break;
-        case 11: case 21: case 31:
-            this->handleCoordCode<11, 21, 31>(n, &text.xAxisDirection);
+        case 72:
+            text.drawingDirection = stringToUnsigned(m_str);
             break;
-        case 210: case 220: case 230:
-            this->handleCoordCode<210, 220, 230>(n, &text.extrusionDirection);
+        case 73:
+            text.lineSpacingStyle = stringToUnsigned(m_str);
             break;
         default:
             this->handleCommonGroupCode(&text, n);
@@ -601,7 +607,7 @@ bool CDxfRead::ReadText()
             text.height = mm(stringToDouble(m_str));
             break;
         case 1:
-            text.str = this->cacheString(this->toUtf8(m_str));
+            text.str = m_strCache.add(this->toUtf8(m_str));
             break;
         case 50:
             text.rotationAngle = stringToDouble(m_str);
@@ -613,7 +619,7 @@ bool CDxfRead::ReadText()
             text.obliqueAngle = stringToDouble(m_str);
             break;
         case 7:
-            text.styleName = this->cacheString(m_str);
+            text.styleName = m_strCache.add(m_str);
             break;
         case 71:
             text.generationFlags = stringToUnsigned(m_str);
@@ -733,7 +739,7 @@ bool CDxfRead::ReadVertex(Dxf_POLYLINE::Vertex* vertex)
 {
     bool x_found = false;
     bool y_found = false;
-    while (!m_ifs.eof()) {
+    while (!inputStream().eof()) {
         getLine();
         const int n = stringToInt(m_str, StringToErrorMode::ReturnErrorValue);
         if (n == 0) {
@@ -858,7 +864,7 @@ bool CDxfRead::ReadSolid()
 bool CDxfRead::ReadPolyLine()
 {
     Dxf_POLYLINE polyline;
-    while (!m_ifs.eof()) {
+    while (!inputStream().eof()) {
         getLine();
         const int n = stringToInt(m_str, StringToErrorMode::ReturnErrorValue);
         if (isStringToErrorValue(n)) {
@@ -922,7 +928,7 @@ bool CDxfRead::ReadInsert()
     auto fnCodeHandler = [&](int n) {
         switch (n) {
         case 2:
-            insert.blockName = this->cacheString(m_str);
+            insert.blockName = m_strCache.add(m_str);
             break;
         case 10: case 20: case 30:
             this->handleCoordCode(n, &insert.insertPoint);
@@ -969,7 +975,7 @@ bool CDxfRead::ReadDimension()
     DxfCoords p = {}; // dimpoint
     double rot = -1.0; // rotation
 
-    while (!m_ifs.eof()) {
+    while (!inputStream().eof()) {
         getLine();
         const int n = stringToInt(m_str, StringToErrorMode::ReturnErrorValue);
         if (n == 0) {
@@ -1021,7 +1027,7 @@ bool CDxfRead::ReadBlock()
     Dxf_BLOCK block;
     m_currentBlock = &block;
     auto _ = gsl::finally([=]{ m_currentBlock = nullptr; });
-    while (!m_ifs.eof()) {
+    while (!inputStream().eof()) {
         getLine();
         const int n = stringToInt(m_str, StringToErrorMode::ReturnErrorValue);
         if (isStringToErrorValue(n)) {
@@ -1050,10 +1056,10 @@ bool CDxfRead::ReadBlock()
         }
             break;
         case 2: case 3:
-            block.name = this->cacheString(m_str);
+            block.name = m_strCache.add(m_str);
             break;
         case 8:
-            block.layerName = this->cacheString(m_str);
+            block.layerName = m_strCache.add(m_str);
             break;
         case 10: case 20: case 30:
             this->handleCoordCode(n, &block.basePoint);
@@ -1062,10 +1068,10 @@ bool CDxfRead::ReadBlock()
             block.flags = stringToUnsigned(m_str);
             break;
         case 1:
-            block.xrefPathName = this->cacheString(m_str);
+            block.xrefPathName = m_strCache.add(m_str);
             break;
         case 4:
-            block.description = this->cacheString(m_str);
+            block.description = m_strCache.add(m_str);
             break;
         default:
             break;
@@ -1102,7 +1108,7 @@ void CDxfRead::getLine()
         return;
     }
 
-    std::getline(m_ifs, m_str);
+    std::getline(inputStream(), m_str);
     m_gcount = m_str.size();
 
     // Erase leading whitespace characters
@@ -1151,7 +1157,7 @@ bool CDxfRead::ReadMeasurement()
 bool CDxfRead::ReadLayer()
 {
     Dxf_LAYER layer;
-    while (!m_ifs.eof()) {
+    while (!inputStream().eof()) {
         getLine();
         const int n = stringToInt(m_str, StringToErrorMode::ReturnErrorValue);
         if (n == 0) {
@@ -1172,10 +1178,10 @@ bool CDxfRead::ReadLayer()
         getLine();
         switch (n) {
         case 2:
-            layer.name = this->cacheString(m_str);
+            layer.name = m_strCache.add(m_str);
             break;
         case 6:
-            layer.lineTypeName = this->cacheString(m_str);
+            layer.lineTypeName = m_strCache.add(m_str);
             break;
         case 62:
             layer.colorId = stringToInt(m_str);
@@ -1194,7 +1200,7 @@ bool CDxfRead::ReadLayer()
 bool CDxfRead::ReadStyle()
 {
     Dxf_STYLE style;
-    while (!m_ifs.eof()) {
+    while (!inputStream().eof()) {
         getLine();
         const int n = stringToInt(m_str, StringToErrorMode::ReturnErrorValue);
         if (n == 0) {
@@ -1215,7 +1221,7 @@ bool CDxfRead::ReadStyle()
         getLine();
         switch (n) {
         case 2:
-            style.name = this->cacheString(m_str);
+            style.name = m_strCache.add(m_str);
             break;
         case 40:
             style.fixedTextHeight = mm(stringToDouble(m_str));
@@ -1227,10 +1233,10 @@ bool CDxfRead::ReadStyle()
             style.obliqueAngle = stringToDouble(m_str);
             break;
         case 3:
-            style.primaryFontFileName = this->cacheString(m_str);
+            style.primaryFontFileName = m_strCache.add(m_str);
             break;
         case 4:
-            style.bigFontFileName = this->cacheString(m_str);
+            style.bigFontFileName = m_strCache.add(m_str);
             break;
         default:
             break; // skip the next line
@@ -1315,10 +1321,10 @@ void CDxfRead::handleCommonGroupCode(Dxf_BaseEntity* entity, int n)
 {
     switch (n) {
     case 6:
-        entity->lineTypeName = this->cacheString(m_str);
+        entity->lineTypeName = m_strCache.add(m_str);
         break;
     case 8:
-        entity->layerName = this->cacheString(m_str);
+        entity->layerName = m_strCache.add(m_str);
         break;
     case 60:
         entity->isVisible = (stringToInt(m_str) == 0);
@@ -1345,10 +1351,13 @@ void CDxfRead::handleCommonGroupCode(Dxf_BaseGeom2dEntity* entity, int n)
     }
 }
 
-void CDxfRead::read()
+void CDxfRead::read(std::istream& stream)
 {
-    m_stringPools.clear();
-    m_stringCache.clear();
+    m_inputStream = &stream;
+    m_inputStream->imbue(std::locale::classic());
+    auto _ = gsl::finally([&]{ m_inputStream = nullptr; });
+
+    m_strCache.clear();
 
     m_codePage.clear();
 
@@ -1386,11 +1395,12 @@ void CDxfRead::read()
     mapHeaderVarHandler.insert({ "$MEASUREMENT", [=]{ return ReadMeasurement(); } });
     mapHeaderVarHandler.insert({ "$ACADVER", [=]{ return ReadAcadVer(); } });
     mapHeaderVarHandler.insert({ "$DWGCODEPAGE", [=]{ return ReadDwgCodePage(); } });
+    //mapHeaderVarHandler.insert({ "$PDMODE", [=]{ read_HEADER_variableValue(); } });
 
     getLine();
 
-    ScopedCLocale _(LC_NUMERIC);
-    while (!m_ifs.eof()) {
+    ScopedCLocale _c(LC_NUMERIC);
+    while (!inputStream().eof()) {
         {   // Handle header variable
             auto itHandler = mapHeaderVarHandler.find(m_str);
             if (itHandler != mapHeaderVarHandler.cend()) {
@@ -1460,39 +1470,13 @@ std::streamsize CDxfRead::gcount() const
     return m_gcount;
 }
 
-DxfStringRef CDxfRead::cacheString(const std::string& str, bool* cacheHit)
+std::istream& CDxfRead::inputStream()
 {
-    // Look cache
-    {
-        auto it = m_stringCache.find(str);
-        if (it != m_stringCache.cend()) {
-            if (cacheHit)
-                *cacheHit = true;
-
-            return *it;
-        }
+    if (m_inputStream) {
+        return *m_inputStream;
     }
-
-    // Allocate new pool if `str` doesn't fit in current pool
-    if (m_stringPools.empty()
-        || (m_stringPools.back().capacity() - m_stringPools.back().size()) < str.size()
-       )
-    {
-        std::string pool;
-        constexpr size_t defaultPoolSize = 512 * 1024; // 512KB
-        pool.reserve(std::max(defaultPoolSize, str.size()));
-        m_stringPools.push_back(std::move(pool));
+    else {
+        static std::istringstream istr;
+        return istr;
     }
-
-    // Append string to current pool
-    std::string& pool = m_stringPools.back();
-    const size_t poolSizeBeforeAlloc = pool.size();
-    pool.append(str);
-    std::string_view vstr{pool.c_str() + poolSizeBeforeAlloc, pool.size() - poolSizeBeforeAlloc};
-    // Cache string
-    m_stringCache.insert(vstr);
-    if (cacheHit)
-        *cacheHit = false;
-
-    return vstr;
 }

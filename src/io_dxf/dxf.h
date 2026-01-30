@@ -1,9 +1,8 @@
-// dxf.h
-// Copyright (c) 2009, Dan Heeks
-// This program is released under the BSD license. See the file COPYING for details.
-// modified 2018 wandererfan
-
-// MAYO: file taken from FreeCad/src/Mod/Import/App/dxf.h -- commit #55292e9
+/****************************************************************************
+** Copyright (c) 2026, Fougue Ltd. <https://www.fougue.pro>
+** All rights reserved.
+** See license at https://github.com/fougue/mayo/blob/master/LICENSE.txt
+****************************************************************************/
 
 #pragma once
 
@@ -13,11 +12,9 @@
 #include "dxf_format_tables.h"
 
 #include <functional>
-#include <fstream>
+#include <istream>
 #include <iosfwd>
-#include <list>
 #include <unordered_map>
-#include <unordered_set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,10 +22,12 @@
 
 #include <gsl/span>
 
+#include "../base/string_cache.h"
+
 class CDxfRead {
 public:
-    CDxfRead(const char* filepath); // this opens the file
-    virtual ~CDxfRead(); // this closes the file
+    CDxfRead();
+    virtual ~CDxfRead();
 
     bool failed() const { return m_fail; }
 
@@ -38,7 +37,7 @@ public:
     const Dxf_LAYER* findLayer(DxfStringRef name) const;
     const Dxf_STYLE* findStyle(DxfStringRef name) const;
 
-    void read();
+    void read(std::istream& stream);
     gsl::span<const Dxf_EntityVariant> allEntities() const { return m_entities; }
 
 protected:
@@ -50,7 +49,9 @@ protected:
     virtual std::string toUtf8(const std::string& strSource) { return strSource; }
 
 private:
-    std::ifstream m_ifs;
+    std::istream& inputStream();
+
+    std::istream* m_inputStream = nullptr;
 
     bool m_fail = false;
     std::string m_str;
@@ -113,14 +114,16 @@ private:
     template<typename EntityValue, typename Entity>
     void addEntity(Entity&& entity, std::vector<EntityValue>& entityStore);
 
-    DxfStringRef cacheString(const std::string& str, bool* cacheHit = nullptr);
-    std::list<std::string> m_stringPools;
-    std::unordered_set<std::string_view> m_stringCache;
-
     DxfVersion m_version = DxfVersion::RUnknown;  // Version from $ACADVER variable in DXF
 
     // Code Page name from $DWGCODEPAGE or null if none/not read yet
     std::string m_codePage;
+    // Point display mode
+    unsigned m_pdmode = 0;
+    // Point display size
+    double m_pdsize = 0.;
+
+    Mayo::StringCache m_strCache;
 
     std::vector<Dxf_POINT> m_points;
     std::vector<Dxf_ARC> m_arcs;

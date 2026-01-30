@@ -10,7 +10,6 @@
 #include "../base/io_single_format_factory.h"
 
 #include <TopoDS_Shape.hxx>
-#include <memory>
 #include <string>
 
 namespace Mayo::IO {
@@ -18,6 +17,8 @@ namespace Mayo::IO {
 // Reader for DXF file format based on FreeCad's CDxfRead
 class DxfReader : public Reader {
 public:
+    ~DxfReader();
+
     bool readFile(const FilePath& filepath, TaskProgress* progress) override;
     TDF_LabelSequence transfer(DocumentPtr doc, TaskProgress* progress) override;
 
@@ -42,7 +43,7 @@ private:
         TopoDS_Shape shape;
     };
     Parameters m_params;
-    std::unique_ptr<Internal> m_internal;
+    Internal* m_internal = nullptr;
 };
 
 // Provides factory to create DxfReader objects

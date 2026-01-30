@@ -252,7 +252,7 @@ gp_Vec ocsVecToWcs(const DxfCoords& vec, const Frame& frame)
 
 class DxfReader::Internal : public CDxfRead {
 public:
-    Internal(const FilePath& filepath, TaskProgress* progress = nullptr);
+    bool read(const FilePath& filepath, TaskProgress* progress = nullptr);
 
     void setTargetDocument(const DocumentPtr& doc) { m_targetDoc = doc; }
     void setMessenger(Messenger* messenger) { m_messenger = messenger; }
@@ -262,6 +262,7 @@ public:
 
     TopoDS_Shape createEntityShape(const Dxf_EntityVariant& entityVar);
     TopoDS_Shape createBlockShape(const Dxf_BLOCK& block);
+
     TopoDS_Shape createShape(const Dxf_3DFACE& face);
     TopoDS_Shape createShape(const Dxf_ARC& arc);
     TopoDS_Shape createShape(const Dxf_CIRCLE& circle);
@@ -269,12 +270,12 @@ public:
     TopoDS_Shape createShape(const Dxf_INSERT& insert);
     TopoDS_Shape createShape(const Dxf_LINE& line);
     TopoDS_Shape createShape(const Dxf_LWPOLYLINE& polyline);
-    void createShape(const Dxf_MTEXT& mtext);
-    void createShape(const Dxf_POINT& point);
-    void createShape(const Dxf_POLYLINE& polyline);
-    void createShape(const Dxf_SOLID& solid);
-    void createShape(const Dxf_SPLINE& spline);
-    void createShape(const Dxf_TEXT& text);
+    TopoDS_Shape createShape(const Dxf_MTEXT& mtext);
+    TopoDS_Shape createShape(const Dxf_POINT& point);
+    TopoDS_Shape createShape(const Dxf_POLYLINE& polyline);
+    TopoDS_Shape createShape(const Dxf_SOLID& solid);
+    TopoDS_Shape createShape(const Dxf_SPLINE& spline);
+    TopoDS_Shape createShape(const Dxf_TEXT& text);
 
     static OccHandle<Geom_BSplineCurve> createSplineFromPolesAndKnots(const Dxf_SPLINE& spline);
     static OccHandle<Geom_BSplineCurve> createInterpolationSpline(const Dxf_SPLINE& spline);
@@ -290,7 +291,6 @@ protected:
     std::string toUtf8(const std::string& strSource) override;
 
 private:
-
     enum class BlockState {
         Unvisited, Visiting, Resolved
     };
@@ -339,17 +339,23 @@ public:
     PropertyEnumeration fontNameForTextObjects{ this, textId("fontNameForTextObjects"), &systemFontNames() };
 };
 
+DxfReader::~DxfReader()
+{
+    delete m_internal;
+}
+
 bool DxfReader::readFile(const FilePath& filepath, TaskProgress* progress)
 {
-    m_internal = std::make_unique<DxfReader::Internal>(filepath, progress);
+    delete m_internal;
+    m_internal = new DxfReader::Internal;
     m_internal->setParameters(m_params);
     m_internal->setMessenger(this->messenger() ? this->messenger() : &Messenger::null());
-    m_internal->read();
-    return !m_internal->failed();
+    return m_internal->read(filepath, progress);
 }
 
 TDF_LabelSequence DxfReader::transfer(DocumentPtr doc, TaskProgress* progress)
 {
+#if 0
     if (!m_internal)
         return {};
 
@@ -470,6 +476,9 @@ TDF_LabelSequence DxfReader::transfer(DocumentPtr doc, TaskProgress* progress)
     }
 
     return seqLabel;
+#else
+    return {};
+#endif
 }
 
 std::unique_ptr<PropertyGroup> DxfReader::createProperties(PropertyGroup* parentGroup)
@@ -486,6 +495,18 @@ void DxfReader::applyProperties(const PropertyGroup* group)
         m_params.groupLayers = ptr->groupLayers;
         m_params.fontNameForTextObjects = ptr->fontNameForTextObjects.valueName();
     }
+}
+
+bool DxfReader::Internal::read(const FilePath& filepath, TaskProgress* progress)
+{
+    std::ifstream fstr(filepath);
+    if (!fstr.is_open())
+        return false;
+
+    m_fileSize = filepathFileSize(filepath);
+    m_progress = progress;
+    CDxfRead::read(fstr);
+    return this->failed();
 }
 
 void DxfReader::Internal::getLine()
@@ -573,14 +594,7 @@ std::string DxfReader::Internal::toUtf8(const std::string& strSource)
 #endif
 }
 
-DxfReader::Internal::Internal(const FilePath& filepath, TaskProgress* progress)
-    : CDxfRead(filepath.u8string().c_str()),
-      m_progress(progress)
-{
-    if (!this->failed())
-        m_fileSize = filepathFileSize(filepath);
-}
-
+#if 0
 void DxfReader::Internal::OnReadPolyline(const Dxf_POLYLINE& polyline)
 {
     const auto& vertices = polyline.vertices;
@@ -841,6 +855,7 @@ void DxfReader::Internal::OnReadSolid(const Dxf_SOLID& solid)
         m_messenger->emitError("OnReadSolid() failed");
     }
 }
+#endif
 
 TopoDS_Shape DxfReader::Internal::createBlockShape(const Dxf_BLOCK& block)
 {
@@ -871,19 +886,19 @@ TopoDS_Shape DxfReader::Internal::createEntityShape(const Dxf_EntityVariant& ent
 {
     const TopoDS_Shape entityShape = std::visit(Cpp::Overloaded{
         [](std::monostate) { return TopoDS_Shape{}; },
-        [=](std::reference_wrapper<const Dxf_3DFACE> obj) { this->createShape(obj); },
-        [=](std::reference_wrapper<const Dxf_ARC> obj) { this->createShape(obj); },
-        [=](std::reference_wrapper<const Dxf_CIRCLE> obj) { this->createShape(obj); },
-        [=](std::reference_wrapper<const Dxf_ELLIPSE> obj) { this->createShape(obj); },
-        [=](std::reference_wrapper<const Dxf_INSERT> obj) { this->createShape(obj); },
-        [=](std::reference_wrapper<const Dxf_LINE> obj) { this->createShape(obj); },
-        [=](std::reference_wrapper<const Dxf_LWPOLYLINE> obj) { this->createShape(obj); },
-        [=](std::reference_wrapper<const Dxf_MTEXT> obj) { this->createShape(obj); },
-        [=](std::reference_wrapper<const Dxf_POINT> obj) { this->createShape(obj); },
-        [=](std::reference_wrapper<const Dxf_POLYLINE> obj) { this->createShape(obj); },
-        [=](std::reference_wrapper<const Dxf_SOLID> obj) { this->createShape(obj); },
-        [=](std::reference_wrapper<const Dxf_SPLINE> obj) { this->createShape(obj); },
-        [=](std::reference_wrapper<const Dxf_TEXT> obj) { this->createShape(obj); }
+        [=](std::reference_wrapper<const Dxf_3DFACE> obj) { return createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_ARC> obj) { return createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_CIRCLE> obj) { return createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_ELLIPSE> obj) { return createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_INSERT> obj) { return createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_LINE> obj) { return createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_LWPOLYLINE> obj) { return createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_MTEXT> obj) { return createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_POINT> obj) { return createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_POLYLINE> obj) { return createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_SOLID> obj) { return createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_SPLINE> obj) { return createShape(obj); },
+        [=](std::reference_wrapper<const Dxf_TEXT> obj) { return createShape(obj); }
     }, entityVar);
     return entityShape;
 }
@@ -895,6 +910,7 @@ TopoDS_Shape DxfReader::Internal::createShape(const Dxf_3DFACE& face)
     }
     catch (...) {
         m_messenger->emitError("createShape(3DFACE) failed");
+        return {};
     }
 }
 
@@ -1120,7 +1136,6 @@ TopoDS_Shape DxfReader::Internal::createShape(const Dxf_LWPOLYLINE& polyline)
     };
 
     BRepBuilderAPI_MakeWire wireBuilder;
-
     for (size_t i = 0; i + 1 < n; ++i) {
         const auto& v0 = polyline.vertices.at(i);
         const auto& v1 = polyline.vertices.at(i+1);
@@ -1144,7 +1159,7 @@ TopoDS_Shape DxfReader::Internal::createShape(const Dxf_LWPOLYLINE& polyline)
         const gp_Pnt p0 = makePolar(vL);
         const gp_Pnt p1 = makePolar(vF);
 
-        if (std::abs(vL.bulge) < 1e-12) {
+        if (MathUtils::fuzzyIsNull(vL.bulge)) {
             wireBuilder.Add(BRepBuilderAPI_MakeEdge(p0, p1));
         } else {
             OccHandle<Geom_TrimmedCurve> arc = makeArcFromBulge(p0, p1, vL.bulge, normal);
@@ -1168,6 +1183,48 @@ TopoDS_Shape DxfReader::Internal::createShape(const Dxf_LWPOLYLINE& polyline)
     return makeExtrusionShape(wireBuilder.Wire(), polyline.thickness, pl.frame.w);
 }
 
+TopoDS_Shape DxfReader::Internal::createShape(const Dxf_MTEXT& mtext)
+{
+    return {};
+}
+
+TopoDS_Shape DxfReader::Internal::createShape(const Dxf_POINT& point)
+{
+    return {};
+}
+
+TopoDS_Shape DxfReader::Internal::createShape(const Dxf_POLYLINE& polyline)
+{
+    return {};
+}
+
+TopoDS_Shape DxfReader::Internal::createShape(const Dxf_SOLID& solid)
+{
+    Dxf_QuadBase quad = solid;
+    if (solid.hasCorner4) {
+        // See https://ezdxf.readthedocs.io/en/stable/dxfentities/solid.html
+        std::swap(quad.corner3, quad.corner4);
+    }
+
+    try {
+        return makeFace(quad);
+    }
+    catch (...) {
+        m_messenger->emitError("createShape(Dxf_SOLID) failed");
+        return {};
+    }
+}
+
+TopoDS_Shape DxfReader::Internal::createShape(const Dxf_SPLINE& spline)
+{
+    return {};
+}
+
+TopoDS_Shape DxfReader::Internal::createShape(const Dxf_TEXT& text)
+{
+    return {};
+}
+
 void DxfReader::Internal::ReportError(const std::string& msg)
 {
     m_messenger->emitError(msg);
@@ -1189,6 +1246,7 @@ gp_Pnt DxfReader::Internal::toPnt(const DxfCoords& coords) const
 
 void DxfReader::Internal::addShape(const TopoDS_Shape& shape, const Dxf_BaseEntity& srcEntity)
 {
+#if 0
     const Dxf_LAYER* layer = m_internal->findLayer(srcEntity.layerName);
     DxfColorIndex colorId = srcEntity.colorId;
     if (colorId == dxfColorByLayer && layer)
@@ -1228,6 +1286,7 @@ void DxfReader::Internal::addShape(const TopoDS_Shape& shape, const Dxf_BaseEnti
         decltype(m_layers)::value_type pair(std::move(layerName), { newEntity });
         m_layers.insert(std::move(pair));
     }
+#endif
 }
 
 TopoDS_Face DxfReader::Internal::makeFace(const Dxf_QuadBase& quad)
